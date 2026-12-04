@@ -1,0 +1,33 @@
+dwc2 gadget: NAK an OUT endpoint until a request is queued for it.
+
+With the ACM console off nothing opens ttyGS0, so u_serial queues no buffer
+on the ACM bulk OUT endpoint, which dwc2_hsotg_ep_enable left active with
+NAK clear (only isochronous OUT endpoints got SNAK).  The core took a host
+write into the shared RxFIFO, where in DMA mode nothing could take it out:
+RXFLVL stuck on, DOEPTSIZ PktCnt 0 -> 0x3ff, every OUT endpoint stopped
+(ECM, EP0 SETUPs) until a VBUS cycle reset the core.  Measured 2026-12-05.
+
+diff --git a/drivers/usb/dwc2/gadget.c b/drivers/usb/dwc2/gadget.c
+--- a/drivers/usb/dwc2/gadget.c
++++ b/drivers/usb/dwc2/gadget.c
+@@ -4291,6 +4291,20 @@
+ 			epctrl |= DXEPCTL_CNAK;
+ 	}
+ 
++	/*
++	 * An OUT endpoint NAKs until a request is queued for it
++	 * (dwc2_hsotg_start_req clears the NAK when it starts one).  Without
++	 * this only isochronous OUT endpoints did, and the core takes a packet
++	 * for an endpoint that has no buffer -- u_serial queues none until its
++	 * tty is opened.  In DMA mode nothing takes that packet out of the
++	 * RxFIFO every OUT endpoint shares, so all OUT traffic stops, EP0's
++	 * SETUPs included, until a core reset; a USB reset does not clear it.
++	 * Seen on the iPad mini (descriptor DMA): one byte into the never-
++	 * opened ACM port of g_cdc stopped the gadget's network.
++	 */
++	if (!dir_in)
++		epctrl |= DXEPCTL_SNAK;
++
+ 	dev_dbg(hsotg->dev, "%s: write DxEPCTL=0x%08x\n",
+ 		__func__, epctrl);
+ 
