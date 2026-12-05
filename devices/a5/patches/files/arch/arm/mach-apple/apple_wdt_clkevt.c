@@ -41,6 +41,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/kexec.h>
 #include <linux/math64.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -124,6 +125,13 @@ void __init apple_s5l_wdt_clocksource_init(void)
 		return;
 	}
 
+	/* A kernel started by kexec (or by anything but linux-boot, which clears
+	 * CTRL before the jump) can arrive with RESET_EN still set and a bite
+	 * pending: this counter is our tick, nobody would ever push it out. */
+	if (readl_relaxed(wdt_base + WDT_CTRL) & WDT_CTRL_RESET_EN) {
+		writel(0, wdt_base + WDT_CTRL);
+		pr_warn("CS: the watchdog was armed at boot; disarmed\n");
+	}
 	clocksource_register_hz(&apple_wdt_cs, APPLE_WDT_REF_HZ);
 	sched_clock_register(apple_wdt_sched_read, 32, APPLE_WDT_REF_HZ);
 	register_current_timer_delay(&apple_wdt_delay);
@@ -210,7 +218,9 @@ static int apple_wdt_restart(struct sys_off_data *data)
  */
 static int apple_wdt_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
-	if (action == SYS_RESTART) {
+	/* Not for kexec: the next kernel would inherit the armed bite (it reset
+	 * the iPad 10 s into a kexec'd kernel, 2026-12-04). */
+	if (action == SYS_RESTART && !kexec_in_progress) {
 		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
 
 		writel_relaxed(now + 10 * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
