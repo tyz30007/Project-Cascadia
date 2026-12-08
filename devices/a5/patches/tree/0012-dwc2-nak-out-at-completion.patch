@@ -1,0 +1,37 @@
+dwc2: NAK an OUT endpoint when one of its requests completes (mainline v2 of 0008).
+
+Review of the mainline submission (Sashiko, 2026-12-07): in descriptor
+DMA mode the core does not NAK after an OUT transfer, and
+dwc2_hsotg_complete_request() starts the next request only after the
+giveback, with the lock dropped -- a packet in that window lands in the
+shared RxFIFO with no buffer. Set SNAK before the giveback (0008 already
+sets it when the queue runs empty); dwc2_hsotg_start_req() clears it.
+Also drop the isochronous case's own SNAK, which 0008's unconditional
+one makes redundant. Test kernel for the mainline v2 only.
+
+--- a/drivers/usb/dwc2/gadget.c
++++ b/drivers/usb/dwc2/gadget.c
+@@ -2150,6 +2150,15 @@
+ 	if (hs_req->req.status == -EINPROGRESS)
+ 		hs_req->req.status = result;
+ 
++	/*
++	 * NAK the OUT endpoint until its next request is started: in
++	 * descriptor DMA mode the core does not NAK after a transfer, and the
++	 * next request is started only after the giveback below, with the
++	 * lock dropped. dwc2_hsotg_start_req() clears the NAK.
++	 */
++	if (!result && !hs_ep->dir_in && hs_ep->index && !hs_ep->isochronous)
++		dwc2_set_bit(hsotg, DOEPCTL(hs_ep->index), DXEPCTL_SNAK);
++
+ 	if (using_dma(hsotg))
+ 		dwc2_hsotg_unmap_dma(hsotg, hs_ep, hs_req);
+ 
+@@ -4218,7 +4227,6 @@
+ 			mask |= DIEPMSK_NAKMSK;
+ 			dwc2_writel(hsotg, mask, DIEPMSK);
+ 		} else {
+-			epctrl |= DXEPCTL_SNAK;
+ 			mask = dwc2_readl(hsotg, DOEPMSK);
+ 			mask |= DOEPMSK_OUTTKNEPDISMSK;
+ 			dwc2_writel(hsotg, mask, DOEPMSK);

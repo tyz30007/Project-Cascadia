@@ -1,0 +1,26 @@
+u_ether: keep is_suspend on connect during a USB 3 function suspend (mainline v2 of 0011).
+
+Review of the mainline submission (Sashiko, 2026-12-07): on USB 3 a host
+can suspend just the function (SetFeature(FUNCTION_SUSPEND)) with the
+link in U0, so a SET_INTERFACE can reach gether_connect() while
+func_suspended is set; clearing is_suspend there would desynchronise the
+two. Clear it only when the function is not function-suspended. No
+change on USB 2 (func_suspended is never set). Test kernel for the
+mainline v2 only.
+
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -1156,9 +1156,11 @@
+ 		 * and a function's disable callback (ecm_disable()) skips
+ 		 * gether_disconnect(), which would clear it, when the data
+ 		 * endpoints were never enabled: a stale flag here would hold
+-		 * every packet in eth_start_xmit() until a bus resume.
++		 * every packet in eth_start_xmit() until a bus resume.  A
++		 * USB 3 function suspend keeps it: its resume will clear it.
+ 		 */
+-		link->is_suspend = false;
++		if (!link->func.func_suspended)
++			link->is_suspend = false;
+ 		if (netif_running(dev->net)) {
+ 			if (link->open)
+ 				link->open(link);
