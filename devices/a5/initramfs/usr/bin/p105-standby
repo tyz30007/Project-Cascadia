@@ -120,11 +120,38 @@ do_status() {
     echo "battery:    ${bat_cap}% (${bat_st}) ${bat_mv} mV, ${bat_ma} mA"
 }
 
+do_suspend() {
+    if ! grep -qw freeze /sys/power/state 2>/dev/null; then
+        echo "p105-standby: s2idle (freeze) not available in /sys/power/state" >&2
+        return 1
+    fi
+    do_enter
+    echo 0 > /sys/power/pm_test 2>/dev/null || echo none > /sys/power/pm_test 2>/dev/null || true
+    echo freeze > /sys/power/state
+    rc=$?
+    do_exit
+    return $rc
+}
+
+do_suspend_test() {
+    if [ ! -w /sys/power/pm_test ]; then
+        echo "p105-standby: /sys/power/pm_test unavailable (CONFIG_PM_DEBUG)" >&2
+        return 1
+    fi
+    echo devices > /sys/power/pm_test
+    echo freeze > /sys/power/state
+    rc=$?
+    echo none > /sys/power/pm_test
+    return $rc
+}
+
 case "${1:-status}" in
-    enter)  do_enter ;;
-    exit)   do_exit ;;
-    now)    echo 4 > "$BL/bl_power" 2>/dev/null || true; do_enter ;;
-    wake)   do_exit; echo 0 > "$BL/bl_power" 2>/dev/null || true ;;
-    status) do_status ;;
-    *)      echo "usage: p105-standby [enter|exit|now|wake|status]" >&2; exit 2 ;;
+    enter)        do_enter ;;
+    exit)         do_exit ;;
+    now)          echo 4 > "$BL/bl_power" 2>/dev/null || true; do_enter ;;
+    wake)         do_exit; echo 0 > "$BL/bl_power" 2>/dev/null || true ;;
+    suspend)      do_suspend ;;
+    suspend-test) do_suspend_test ;;
+    status)       do_status ;;
+    *)            echo "usage: p105-standby [enter|exit|now|wake|suspend|suspend-test|status]" >&2; exit 2 ;;
 esac
