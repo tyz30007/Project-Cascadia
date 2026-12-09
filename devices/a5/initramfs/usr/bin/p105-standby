@@ -29,6 +29,10 @@ lock_acquire() {
     trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT INT TERM
 }
 
+lock_release() {
+    rmdir "$LOCK" 2>/dev/null || true
+}
+
 otg_is_host() {
     for r in /sys/bus/platform/devices/*.phy/otg_role; do
         [ -r "$r" ] && [ "$(cat "$r" 2>/dev/null)" = host ] && return 0
@@ -70,6 +74,7 @@ entered=$(cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0)
 cpu1_off=$cpu1_off
 wifi_unbound=$wifi_unbound
 EOF
+    lock_release
 }
 
 do_exit() {
@@ -94,6 +99,7 @@ do_exit() {
     fi
 
     rm -f "$STATE"
+    lock_release
 }
 
 do_status() {
