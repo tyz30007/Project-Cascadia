@@ -82,6 +82,7 @@ struct amtd {
 	u16 *eb_block;
 	u8 *eb_bank;
 	unsigned long *bad;
+	unsigned long *bad_checked;	/* NULL when all blocks scanned at attach */
 	u32 pages;			/* per eraseblock */
 	bool slc;
 	bool writable;
@@ -288,6 +289,22 @@ static int amtd_isbad(struct mtd_info *mtd, loff_t ofs)
 
 	if (amtd_locate(m, ofs, &eb, &page, &poff))
 		return -EINVAL;
+	if (m->bad_checked && !test_bit(eb, m->bad_checked)) {
+		mutex_lock(&m->lock);
+		if (!test_bit(eb, m->bad_checked)) {
+			u8 st = 0;
+			int ret = apple_ppn_read_page(m->ppn, m->eb_bank[eb], m->eb_block[eb],
+						      0, m->slc, m->buf, m->meta, &st);
+
+			if (amtd_classify(ret, st, m->buf) == AMTD_P0_BAD) {
+				pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n",
+					m->eb_bank[eb], m->eb_block[eb], ret, st);
+				set_bit(eb, m->bad);
+			}
+			set_bit(eb, m->bad_checked);
+		}
+		mutex_unlock(&m->lock);
+	}
 	return test_bit(eb, m->bad);
 }
 
@@ -301,6 +318,8 @@ static int amtd_markbad(struct mtd_info *mtd, loff_t ofs)
 	pr_warn("apple_mtd: eb %u (bank %u block %u) marked bad (until the next attach)\n", eb,
 		m->eb_bank[eb], m->eb_block[eb]);
 	set_bit(eb, m->bad);
+	if (m->bad_checked)
+		set_bit(eb, m->bad_checked);
 	return 0;
 }
 
@@ -344,17 +363,29 @@ static int amtd_build_map(struct amtd *m)
 	m->eb_block = kcalloc(total, sizeof(*m->eb_block), GFP_KERNEL);
 	m->eb_bank = kcalloc(total, sizeof(*m->eb_bank), GFP_KERNEL);
 	m->bad = bitmap_zalloc(total, GFP_KERNEL);
-	if (!m->eb_block || !m->eb_bank || !m->bad) {
+	if (!m->writable)
+		m->bad_checked = bitmap_zalloc(total, GFP_KERNEL);
+	if (!m->eb_block || !m->eb_bank || !m->bad || (!m->writable && !m->bad_checked)) {
 		ret = -ENOMEM;
 		goto out;
 	}
-	/* Block by block across the banks: neighbouring eraseblocks on both buses. */
+	/*
+	 * Block by block across the banks: neighbouring eraseblocks on both buses.
+	 * On read-only attach (e.g. the kexec loader), skip the 4k-block page-0
+	 * scan and probe bad blocks lazily in amtd_isbad(): UBI fastmap only
+	 * touches its anchor PEBs, saving ~8 s at boot without weakening the
+	 * writable mtd_confirm=ubi-only safety scan.
+	 */
 	for (block = 0; block < SFTL_BLOCKS && n < total; block++)
 		for (bank = 0; bank < SFTL_BANKS && n < total; bank++) {
 			if (!amtd_wanted(m->ftl_area, block, fs->usage[bank][block]))
 				continue;
 			m->eb_block[n] = block;
 			m->eb_bank[n] = bank;
+			if (!m->writable) {
+				n++;
+				continue;
+			}
 			st = 0;
 			ret = apple_ppn_read_page(m->ppn, bank, block, 0, m->slc, m->buf, m->meta, &st);
 			switch (amtd_classify(ret, st, m->buf)) {
@@ -376,13 +407,17 @@ static int amtd_build_map(struct amtd *m)
 			n++;
 		}
 	m->neb = n;
-	pr_info("apple_mtd: page 0 of %u blocks: %u UBI, %u other data, %u blank, %u bad\n", n, ubi,
-		foreign, n - ubi - foreign - (u32)bitmap_weight(m->bad, n),
-		(u32)bitmap_weight(m->bad, n));
-	if (m->writable && m->ubi_only && foreign) {
-		pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=ubi-only refuses to write; erase-ios is the install's\n",
-		       foreign);
-		ret = -EPERM;
+	if (!m->writable) {
+		pr_info("apple_mtd: mapped %u blocks read-only (lazy bad-block check)\n", n);
+	} else {
+		pr_info("apple_mtd: page 0 of %u blocks: %u UBI, %u other data, %u blank, %u bad\n",
+			n, ubi, foreign, n - ubi - foreign - (u32)bitmap_weight(m->bad, n),
+			(u32)bitmap_weight(m->bad, n));
+		if (m->ubi_only && foreign) {
+			pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=ubi-only refuses to write; erase-ios is the install's\n",
+			       foreign);
+			ret = -EPERM;
+		}
 	}
 out:
 	sftl_exit(fs);
@@ -399,6 +434,7 @@ static void amtd_free(struct amtd *m)
 	kfree(m->eb_block);
 	kfree(m->eb_bank);
 	bitmap_free(m->bad);
+	bitmap_free(m->bad_checked);
 	vfree(m->buf);
 	kfree(m->meta);
 	vfree(m->vbuf);
