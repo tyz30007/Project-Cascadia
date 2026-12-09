@@ -227,7 +227,7 @@ fi
 # Compressed RAM swap gives a 512 MiB tablet OOM headroom with zero NAND wear.
 if [ -d /sys/block/zram0 ] && [ -b /dev/zram0 ] && command -v mkswap >/dev/null 2>&1 && command -v swapon >/dev/null 2>&1; then
     if ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
-        for alg in zstd lz4 lzo-rle lzo; do
+        for alg in lz4 lzo-rle lzo zstd; do
             if grep -qw "$alg" /sys/block/zram0/comp_algorithm 2>/dev/null; then
                 echo "$alg" > /sys/block/zram0/comp_algorithm 2>/dev/null && break
             fi

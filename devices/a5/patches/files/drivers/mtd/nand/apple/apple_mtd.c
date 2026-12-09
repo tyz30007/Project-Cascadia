@@ -49,6 +49,7 @@
 
 #define AMTD_RESERVED_USAGE	0xbff0
 #define AMTD_MAX_BATCH		16	/* pages per program call */
+#define AMTD_RCACHE_SLOTS	4	/* 4 x 16 KiB page read cache for UBIFS 4 KiB nodes */
 
 static char *p_area = "";
 module_param_named(mtd_area, p_area, charp, 0644);
@@ -74,6 +75,14 @@ static bool p_verify = true;
 module_param_named(mtd_verify, p_verify, bool, 0644);
 MODULE_PARM_DESC(mtd_verify, "Read back every programmed page and compare it");
 
+struct amtd_rcache_slot {
+	bool valid;
+	u32 eb;
+	u32 page;
+	u64 age;
+	u8 *data;
+};
+
 struct amtd {
 	struct mtd_info mtd;
 	struct apple_ppn *ppn;
@@ -91,6 +100,9 @@ struct amtd {
 	u8 *buf;			/* AMTD_MAX_BATCH pages */
 	u8 *meta;			/* SFTL_META_PAGE per page */
 	u8 *vbuf, *vmeta;		/* read-back */
+	u8 *rcache_buf;			/* AMTD_RCACHE_SLOTS * SFTL_PAGE_SIZE */
+	struct amtd_rcache_slot rcache[AMTD_RCACHE_SLOTS];
+	u64 rcache_age;
 };
 
 static struct amtd *amtd_attached;
@@ -157,6 +169,50 @@ static int amtd_read_page(struct amtd *m, u32 eb, u32 page, u8 *buf, u8 *meta)
 	}
 }
 
+static void amtd_rcache_invalidate_eb(struct amtd *m, u32 eb)
+{
+	int i;
+
+	for (i = 0; i < AMTD_RCACHE_SLOTS; i++)
+		if (m->rcache[i].valid && m->rcache[i].eb == eb)
+			m->rcache[i].valid = false;
+}
+
+/* Read one page through the 4-slot LRU cache (caller holds m->lock).
+ * Clean pages (ret == 0) are cached; bitflip (ret > 0) and error pages are not. */
+static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **out_buf)
+{
+	struct amtd_rcache_slot *victim = &m->rcache[0];
+	int i, ret;
+
+	for (i = 0; i < AMTD_RCACHE_SLOTS; i++) {
+		struct amtd_rcache_slot *s = &m->rcache[i];
+
+		if (s->valid && s->eb == eb && s->page == page) {
+			s->age = ++m->rcache_age;
+			*out_buf = s->data;
+			return 0;
+		}
+		if (!s->valid)
+			victim = s;
+		else if (victim->valid && s->age < victim->age)
+			victim = s;
+	}
+
+	victim->valid = false;
+	ret = amtd_read_page(m, eb, page, victim->data, m->meta);
+	if (ret < 0)
+		return ret;
+	if (ret == 0) {
+		victim->eb = eb;
+		victim->page = page;
+		victim->age = ++m->rcache_age;
+		victim->valid = true;
+	}
+	*out_buf = victim->data;
+	return ret;
+}
+
 static int amtd_read(struct mtd_info *mtd, loff_t from, size_t len, size_t *retlen,
 		     u_char *out)
 {
@@ -167,17 +223,18 @@ static int amtd_read(struct mtd_info *mtd, loff_t from, size_t len, size_t *retl
 	mutex_lock(&m->lock);
 	while (len) {
 		u32 eb, page, poff, n;
+		const u8 *pbuf = NULL;
 
 		ret = amtd_locate(m, from, &eb, &page, &poff);
 		if (ret)
 			break;
 		n = min_t(size_t, len, mtd->writesize - poff);
-		ret = amtd_read_page(m, eb, page, m->buf, m->meta);
+		ret = amtd_read_page_cached(m, eb, page, &pbuf);
 		if (ret < 0)
 			break;
 		flips = max(flips, ret);
 		ret = 0;
-		memcpy(out, m->buf + poff, n);
+		memcpy(out, pbuf + poff, n);
 		out += n;
 		from += n;
 		len -= n;
@@ -210,6 +267,7 @@ static int amtd_write(struct mtd_info *mtd, loff_t to, size_t len, size_t *retle
 			ret = -EIO;
 			break;
 		}
+		amtd_rcache_invalidate_eb(m, eb);
 		/* A batch never leaves the eraseblock: pages go in order. */
 		while (n < AMTD_MAX_BATCH && n * mtd->writesize < len && page + n < m->pages) {
 			memcpy(m->buf + n * mtd->writesize, in + n * mtd->writesize, mtd->writesize);
@@ -267,8 +325,10 @@ static int amtd_erase(struct mtd_info *mtd, struct erase_info *instr)
 			ret = -EINVAL;
 		if (!ret && test_bit(eb, m->bad))
 			ret = -EIO;
-		if (!ret)
+		if (!ret) {
+			amtd_rcache_invalidate_eb(m, eb);
 			ret = apple_ppn_erase(m->ppn, m->eb_bank[eb], m->eb_block[eb]);
+		}
 		if (ret) {
 			pr_err("apple_mtd: erase eb %u (bank %u block %u): %d\n", eb,
 			       m->eb_bank[eb], m->eb_block[eb], ret);
@@ -439,6 +499,7 @@ static void amtd_free(struct amtd *m)
 	kfree(m->meta);
 	vfree(m->vbuf);
 	kfree(m->vmeta);
+	vfree(m->rcache_buf);
 	kfree(m);
 }
 
@@ -494,10 +555,13 @@ static int amtd_attach(void)
 	m->meta = kmalloc(AMTD_MAX_BATCH * SFTL_META_PAGE, GFP_KERNEL);
 	m->vbuf = vmalloc(SFTL_PAGE_SIZE);
 	m->vmeta = kmalloc(SFTL_META_PAGE, GFP_KERNEL);
-	if (!m->buf || !m->meta || !m->vbuf || !m->vmeta) {
+	m->rcache_buf = vmalloc(AMTD_RCACHE_SLOTS * SFTL_PAGE_SIZE);
+	if (!m->buf || !m->meta || !m->vbuf || !m->vmeta || !m->rcache_buf) {
 		ret = -ENOMEM;
 		goto err;
 	}
+	for (ret = 0; ret < AMTD_RCACHE_SLOTS; ret++)
+		m->rcache[ret].data = m->rcache_buf + ret * SFTL_PAGE_SIZE;
 	ret = amtd_build_map(m);
 	if (ret)
 		goto err;
