@@ -14,7 +14,8 @@ import sys
 w = sys.argv[1].split()
 assert w.count('root=/dev/ram0') == 1 and w.count('rw') == 1, w
 assert not any(x.startswith(('apple_ppn.', 'apple_ftl.', 'ubi.')) for x in w), w
-w = [x for x in w if x != 'iomem=relaxed']
+w = [x for x in w if x not in ('iomem=relaxed', 'keep_bootcon', 'ignore_loglevel')]
+w = ['loglevel=4' if x.startswith('loglevel=') else x for x in w]
 print(' '.join('root=ubi0:rootfs' if x == 'root=/dev/ram0' else x for x in w),
       'apple_ppn.hold_probe=1 apple_ppn.allow_write=1 apple_ftl.auto_mount=0',
       'apple_ftl.mtd_area=ftl apple_ftl.mtd_slc=1 apple_ftl.mtd_write=1',
