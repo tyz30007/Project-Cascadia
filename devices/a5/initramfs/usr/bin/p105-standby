@@ -126,6 +126,32 @@ do_status() {
     echo "battery:    ${bat_cap}% (${bat_st}) ${bat_mv} mV, ${bat_ma} mA"
 }
 
+usb_is_online() {
+    [ "$(cat /sys/class/power_supply/apple-pmu-usb/online 2>/dev/null)" = 1 ]
+}
+
+do_enter_auto() {
+    do_enter
+    # Stay in light standby while plugged into USB/charger so SSH never drops.
+    if usb_is_online || [ -e /etc/cascadia/no-auto-s2idle ] || ! grep -qw freeze /sys/power/state 2>/dev/null; then
+        return 0
+    fi
+    # Wait for Hold button release before freezing so releasing Hold does not wake immediately.
+    sleep 0.5
+    if usb_is_online || [ "$(cat "$BL/bl_power" 2>/dev/null)" = 0 ]; then
+        return 0
+    fi
+    echo none > /sys/power/pm_test 2>/dev/null || true
+    echo freeze > /sys/power/state 2>/dev/null || return 0
+    # Woke from s2idle: give p105-keys 0.4 s to handle the wake button event;
+    # if the screen is still blanked after a Home/Hold wake, nudge p105-keys via SIGUSR2.
+    sleep 0.4
+    if [ "$(cat "$BL/bl_power" 2>/dev/null)" != 0 ]; then
+        pkill -USR2 -x p105-keys 2>/dev/null || true
+    fi
+    do_exit
+}
+
 do_suspend() {
     if ! grep -qw freeze /sys/power/state 2>/dev/null; then
         echo "p105-standby: s2idle (freeze) not available in /sys/power/state" >&2
@@ -153,6 +179,7 @@ do_suspend_test() {
 
 case "${1:-status}" in
     enter)        do_enter ;;
+    enter-auto)   do_enter_auto ;;
     exit)         do_exit ;;
     now)          echo 4 > "$BL/bl_power" 2>/dev/null || true; do_enter ;;
     wake)         do_exit; echo 0 > "$BL/bl_power" 2>/dev/null || true ;;

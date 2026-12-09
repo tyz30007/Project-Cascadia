@@ -125,6 +125,14 @@ static int is_touch(int fd)
 #define IDLE_CFG "/etc/cascadia/idle-timeout"
 #define DIM_STATE "/run/p105-dim-saved"
 
+static volatile sig_atomic_t g_wake_req = 0;
+
+static void on_wake_sig(int sig)
+{
+	(void)sig;
+	g_wake_req = 1;
+}
+
 static void run_standby(const char *action)
 {
 	const char *bin = access("/usr/bin/p105-standby", X_OK) == 0
@@ -432,6 +440,7 @@ int main(void)
 	int64_t dim_ms = 0, blank_ms = 0, last_act = 0;
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
+	signal(SIGUSR2, on_wake_sig);
 
 	for (int tries = 0; (keys = find(is_buttons, path, sizeof(path))) < 0; tries++) {
 		if (tries == 30) {
@@ -512,12 +521,31 @@ int main(void)
 
 		r = poll(pfds, nfds, timeout);
 		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
+			if (errno != EINTR)
+				break;
+			pfds[0].revents = 0;
+			pfds[1].revents = 0;
+			r = 0;
 		}
 
 		now = now_ms();
+
+		/* Fallback wake signal from p105-standby after s2idle exit */
+		if (g_wake_req) {
+			g_wake_req = 0;
+			if (off) {
+				off = 0;
+				taps = 0;
+				wr_int(BL "bl_power", 0);
+				if (dimmed || access(DIM_STATE, F_OK) == 0)
+					restore_dim_brightness(&dimmed, &saved_level);
+				if (touch >= 0)
+					ioctl(touch, EVIOCGRAB, 0);
+				last_act = now;
+				signal_comm("autorotate", SIGUSR1);
+				fprintf(stderr, "s2idle: screen on -> awake\n");
+			}
+		}
 
 		if (touch < 0) {
 			touch = open_touch_nonblock();
@@ -565,7 +593,7 @@ int main(void)
 					touch = open_touch_nonblock();
 				if (touch >= 0)
 					ioctl(touch, EVIOCGRAB, 1);
-				run_standby("enter");
+				run_standby("enter-auto");
 				fprintf(stderr, "idle: blanked after %lld s -> standby\n",
 					(long long)(blank_ms / 1000LL));
 			} else if (dim_ms > 0 && !dimmed && now - last_act >= dim_ms) {
@@ -622,7 +650,7 @@ int main(void)
 					touch = open_touch_nonblock();
 				if (touch >= 0)
 					ioctl(touch, EVIOCGRAB, 1);
-				run_standby("enter");
+				run_standby("enter-auto");
 				fprintf(stderr, "hold: screen off -> standby\n");
 			} else {
 				run_standby("exit");
