@@ -31,6 +31,7 @@
  * Built static by ./cascadia a5 build (like z2-boot): one C file, no libraries.
  */
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
@@ -117,6 +118,71 @@ static int is_touch(int fd)
 }
 
 #define STEP 64		/* of 0..2047; 64 is about 1 nit, the bottom */
+#define DIM_LEVEL 256	/* ~5 nits: saves ~135 mA when idle before full blank */
+#define DEFAULT_DIM_SEC 120
+#define DEFAULT_BLANK_SEC 300
+#define IDLE_CFG "/etc/cascadia/idle-timeout"
+
+static void run_standby(const char *action)
+{
+	const char *bin = access("/usr/bin/p105-standby", X_OK) == 0
+			  ? "/usr/bin/p105-standby" : "/usr/local/bin/p105-standby";
+	pid_t c;
+
+	if (access(bin, X_OK) != 0)
+		return;
+	c = fork();
+	if (c == 0) {
+		if (fork() == 0) {
+			setsid();
+			execl(bin, "p105-standby", action, (char *)NULL);
+		}
+		_exit(0);
+	}
+	if (c > 0)
+		waitpid(c, NULL, 0);
+}
+
+/* Read optional /etc/cascadia/idle-timeout: "dim_sec blank_sec" or "blank_sec" (0 = off). */
+static void load_idle_cfg(long *dim_ms, long *blank_ms)
+{
+	FILE *f;
+	long a = -1, b = -1;
+	int n;
+
+	*dim_ms = DEFAULT_DIM_SEC * 1000L;
+	*blank_ms = DEFAULT_BLANK_SEC * 1000L;
+	f = fopen(IDLE_CFG, "r");
+	if (!f)
+		return;
+	n = fscanf(f, "%ld %ld", &a, &b);
+	fclose(f);
+	if (n == 1) {
+		if (a <= 0) {
+			*dim_ms = 0;
+			*blank_ms = 0;
+		} else {
+			*blank_ms = a * 1000L;
+			*dim_ms = (a / 2) * 1000L;
+		}
+	} else if (n == 2) {
+		*dim_ms = a > 0 ? a * 1000L : 0;
+		*blank_ms = b > 0 ? b * 1000L : 0;
+	}
+}
+
+static int open_touch_nonblock(void)
+{
+	char tpath[300];
+	int fd = find(is_touch, tpath, sizeof(tpath));
+
+	if (fd >= 0) {
+		int fl = fcntl(fd, F_GETFL, 0);
+		if (fl >= 0)
+			fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	}
+	return fd;
+}
 
 #define LOCK "/run/rotation-lock"
 #define HOME_HOLD_MS 800
@@ -330,10 +396,11 @@ int main(void)
 	char path[300];
 	struct input_event ev;
 	unsigned long sw[BITS(SW_CNT)] = { 0 };
-	int keys, touch = -1, max, level, off = 0, backlight_mode;
+	int keys, touch = -1, max, level, saved_level = -1, off = 0, dimmed = 0, backlight_mode;
 	long home = 0;		/* when Home went down, while it is held and has not acted */
 	long last_tap = 0;	/* when Home last went down */
 	int taps = 0;		/* presses of it in a row, each within HOME_TAP_GAP_MS */
+	long dim_ms = 0, blank_ms = 0, last_act = 0;
 
 	for (int tries = 0; (keys = find(is_buttons, path, sizeof(path))) < 0; tries++) {
 		if (tries == 30) {
@@ -353,23 +420,140 @@ int main(void)
 	level = rd_int(BL "brightness");
 	if (max <= 0 || level < 0)
 		fprintf(stderr, "p105-keys: no backlight at " BL "\n");
+	load_idle_cfg(&dim_ms, &blank_ms);
+	fprintf(stderr, "idle timeout: dim %ld s, blank %ld s (%s)\n",
+		dim_ms / 1000L, blank_ms / 1000L, IDLE_CFG);
+
+	touch = open_touch_nonblock();
+	off = (rd_int(BL "bl_power") > 0) ? 1 : 0;
+	if (off && touch >= 0)
+		ioctl(touch, EVIOCGRAB, 1);
+	last_act = now_ms();
 
 	for (;;) {
-		if (home) {
-			struct pollfd p = { .fd = keys, .events = POLLIN };
-			long left = home + HOME_HOLD_MS - now_ms();
-			int r = left > 0 ? poll(&p, 1, left) : 0;
+		struct pollfd pfds[2];
+		int nfds = 1, timeout = -1, r;
+		long now = now_ms();
 
-			if (r < 0)
-				continue;
-			if (r == 0) {
-				rotation_lock(off, max);
-				home = 0;
-				continue;
+		pfds[0].fd = keys;
+		pfds[0].events = POLLIN;
+		if (touch >= 0) {
+			pfds[1].fd = touch;
+			pfds[1].events = POLLIN;
+			nfds = 2;
+		} else {
+			/* z2-boot may not have created event0 yet; retry every 5 s */
+			timeout = 5000;
+		}
+
+		if (home) {
+			long left = home + HOME_HOLD_MS - now;
+			if (left < 0)
+				left = 0;
+			if (timeout < 0 || left < timeout)
+				timeout = (int)left;
+		}
+		if (!off && max > 0) {
+			if (dim_ms > 0 && !dimmed) {
+				long left = last_act + dim_ms - now;
+				if (left < 0)
+					left = 0;
+				if (timeout < 0 || left < timeout)
+					timeout = (int)left;
+			}
+			if (blank_ms > 0) {
+				long left = last_act + blank_ms - now;
+				if (left < 0)
+					left = 0;
+				if (timeout < 0 || left < timeout)
+					timeout = (int)left;
 			}
 		}
+
+		r = poll(pfds, nfds, timeout);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+
+		now = now_ms();
+
+		if (touch < 0) {
+			touch = open_touch_nonblock();
+			if (touch >= 0 && off)
+				ioctl(touch, EVIOCGRAB, 1);
+		}
+
+		/* Home long-press check */
+		if (home && now >= home + HOME_HOLD_MS) {
+			rotation_lock(off, max);
+			home = 0;
+		}
+
+		/* Passive touch activity (when awake: reset idle & undim; when off: drain) */
+		if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+			struct input_event tev[16];
+			ssize_t n;
+			int got = 0;
+
+			while ((n = read(touch, tev, sizeof(tev))) > 0)
+				got = 1;
+			if (n < 0 && errno != EAGAIN && errno != EINTR) {
+				close(touch);
+				touch = -1;
+			} else if (got && !off) {
+				last_act = now;
+				if (dimmed) {
+					dimmed = 0;
+					if (saved_level > 0)
+						wr_int(BL "brightness", saved_level);
+					fprintf(stderr, "idle: undimmed on touch (%d)\n", saved_level);
+				}
+			}
+		}
+
+		/* Idle auto-dim / auto-blank check */
+		if (!off && max > 0) {
+			if (blank_ms > 0 && now - last_act >= blank_ms) {
+				off = 1;
+				wr_int(BL "bl_power", 4);
+				if (touch < 0)
+					touch = open_touch_nonblock();
+				if (touch >= 0)
+					ioctl(touch, EVIOCGRAB, 1);
+				run_standby("enter");
+				fprintf(stderr, "idle: blanked after %ld s -> standby\n", blank_ms / 1000L);
+			} else if (dim_ms > 0 && !dimmed && now - last_act >= dim_ms) {
+				int cur = rd_int(BL "brightness");
+				if (cur > DIM_LEVEL) {
+					saved_level = cur;
+					wr_int(BL "brightness", DIM_LEVEL);
+					dimmed = 1;
+					fprintf(stderr, "idle: dimmed %d -> %d after %ld s\n",
+						cur, DIM_LEVEL, dim_ms / 1000L);
+				} else {
+					dimmed = 1;
+					saved_level = cur;
+				}
+			}
+		}
+
+		if (!(pfds[0].revents & POLLIN))
+			continue;
 		if (read(keys, &ev, sizeof(ev)) != sizeof(ev))
 			break;
+
+		/* Any real button press refreshes activity when awake */
+		if (!off && ev.type == EV_KEY && ev.value) {
+			last_act = now;
+			if (dimmed) {
+				dimmed = 0;
+				if (saved_level > 0)
+					wr_int(BL "brightness", saved_level);
+			}
+		}
+
 		if (ev.type == EV_KEY && ev.value && (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) &&
 		    !backlight_mode) {
 			vol_step(ev.code == KEY_VOLUMEUP);
@@ -380,24 +564,34 @@ int main(void)
 			level += ev.code == KEY_VOLUMEUP ? STEP : -STEP;
 			level = level < STEP ? STEP : level > max ? max : level;
 			wr_int(BL "brightness", level);
+			saved_level = level;
 			fprintf(stderr, "backlight %s: %d\n",
 				ev.code == KEY_VOLUMEUP ? "up" : "down", level);
 		} else if (ev.type == EV_KEY && ev.value == 1 && ev.code == KEY_POWER) {
+			int cur_bl = rd_int(BL "bl_power");
+			if (cur_bl >= 0)
+				off = (cur_bl > 0) ? 1 : 0;
 			off = !off;
-			wr_int(BL "bl_power", off ? 4 : 0);	/* FB_BLANK_POWERDOWN / UNBLANK */
 			if (off) {
-				char tpath[300];
-
-				touch = find(is_touch, tpath, sizeof(tpath));
+				wr_int(BL "bl_power", 4);	/* FB_BLANK_POWERDOWN */
+				if (touch < 0)
+					touch = open_touch_nonblock();
 				if (touch >= 0)
 					ioctl(touch, EVIOCGRAB, 1);
+				run_standby("enter");
+				fprintf(stderr, "hold: screen off -> standby\n");
 			} else {
-				if (touch >= 0) {
-					ioctl(touch, EVIOCGRAB, 0);
-					close(touch);
-					touch = -1;
+				run_standby("exit");
+				if (dimmed && saved_level > 0) {
+					dimmed = 0;
+					wr_int(BL "brightness", saved_level);
 				}
+				wr_int(BL "bl_power", 0);	/* UNBLANK */
+				if (touch >= 0)
+					ioctl(touch, EVIOCGRAB, 0);
+				last_act = now;
 				signal_comm("autorotate", SIGUSR1);
+				fprintf(stderr, "hold: screen on -> awake\n");
 			}
 		} else if (ev.type == EV_SW && ev.code == SW_MUTE_DEVICE) {
 			backlight_mode = ev.value == SWITCH_BACKLIGHT;
@@ -409,13 +603,29 @@ int main(void)
 			home = 0;
 			if (!ev.value)
 				continue;
+			/* Pressing Home while screen is off wakes it cleanly */
+			if (off) {
+				off = 0;
+				taps = 0;
+				run_standby("exit");
+				if (dimmed && saved_level > 0) {
+					dimmed = 0;
+					wr_int(BL "brightness", saved_level);
+				}
+				wr_int(BL "bl_power", 0);
+				if (touch >= 0)
+					ioctl(touch, EVIOCGRAB, 0);
+				last_act = t;
+				signal_comm("autorotate", SIGUSR1);
+				fprintf(stderr, "home: screen on -> awake\n");
+				continue;
+			}
 			taps = taps && t - last_tap < HOME_TAP_GAP_MS ? taps + 1 : 1;
 			last_tap = t;
 			if (taps == HOME_TAPS) {
 				/* (and this press is not a hold: no rotation lock) */
 				taps = 0;
-				if (!off)
-					task_killer();
+				task_killer();
 				continue;
 			}
 			home = t;
