@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <linux/uinput.h>
 #include <poll.h>
 #include <stdint.h>
 #include <sound/asound.h>
@@ -179,6 +180,57 @@ static void load_idle_cfg(int64_t *dim_ms, int64_t *blank_ms)
 		*dim_ms = a > 0 ? a * 1000LL : 0;
 		*blank_ms = b > 0 ? b * 1000LL : 0;
 	}
+}
+
+static int signal_comm(const char *target, int sig);
+
+static int open_uinput_home(void)
+{
+	struct uinput_setup usetup;
+	int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return -1;
+	if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 ||
+	    ioctl(fd, UI_SET_KEYBIT, KEY_HOMEPAGE) < 0) {
+		close(fd);
+		return -1;
+	}
+	/* Advertise basic keyboard keys so udev/libinput sets ID_INPUT_KEYBOARD=1 */
+	for (int k = KEY_ESC; k <= KEY_Z; k++)
+		ioctl(fd, UI_SET_KEYBIT, k);
+	memset(&usetup, 0, sizeof(usetup));
+	usetup.id.bustype = BUS_VIRTUAL;
+	snprintf(usetup.name, sizeof(usetup.name), "p105-home-key");
+	if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 ||
+	    ioctl(fd, UI_DEV_CREATE) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static void emit_home_key(int ufd)
+{
+	struct input_event ev[2];
+
+	/* Dismiss launcher menu & hide on-screen keyboard if open */
+	signal_comm("fuzzel", SIGTERM);
+	signal_comm("wvkbd-mobintl", SIGUSR1);
+	if (ufd < 0)
+		return;
+	memset(ev, 0, sizeof(ev));
+	ev[0].type = EV_KEY;
+	ev[0].code = KEY_HOMEPAGE;
+	ev[0].value = 1;
+	ev[1].type = EV_SYN;
+	ev[1].code = SYN_REPORT;
+	ev[1].value = 0;
+	if (write(ufd, ev, sizeof(ev)) < 0)
+		return;
+	ev[0].value = 0;
+	if (write(ufd, ev, sizeof(ev)) < 0)
+		return;
 }
 
 static int open_touch_nonblock(void)
@@ -433,7 +485,7 @@ int main(void)
 	char path[300];
 	struct input_event ev;
 	unsigned long sw[BITS(SW_CNT)] = { 0 };
-	int keys, touch = -1, max, level, saved_level = -1, off = 0, dimmed = 0, backlight_mode;
+	int keys, touch = -1, uhome = -1, max, level, saved_level = -1, off = 0, dimmed = 0, backlight_mode;
 	int64_t home = 0;	/* when Home went down, while it is held and has not acted */
 	int64_t last_tap = 0;	/* when Home last went down */
 	int taps = 0;		/* presses of it in a row, each within HOME_TAP_GAP_MS */
@@ -441,6 +493,9 @@ int main(void)
 
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	signal(SIGUSR2, on_wake_sig);
+	uhome = open_uinput_home();
+	if (uhome < 0)
+		fprintf(stderr, "p105-keys: uinput unavailable (short Home tap won't notify labwc): %m\n");
 
 	for (int tries = 0; (keys = find(is_buttons, path, sizeof(path))) < 0; tries++) {
 		if (tries == 30) {
@@ -670,9 +725,17 @@ int main(void)
 		} else if (ev.type == EV_KEY && ev.code == KEY_HOMEPAGE && ev.value != 2) {
 			int64_t t = now_ms();
 
-			home = 0;
-			if (!ev.value)
+			if (!ev.value) {
+				/* Short tap release (hold did not fire, awake): return to main screen */
+				if (home && !off) {
+					home = 0;
+					emit_home_key(uhome);
+					fprintf(stderr, "home: tap -> main screen\n");
+				}
+				home = 0;
 				continue;
+			}
+			home = 0;
 			/* Pressing Home while screen is off wakes it cleanly */
 			if (off) {
 				off = 0;
