@@ -118,6 +118,7 @@ cat > /etc/xdg/labwc/environment <<'END'
 XCURSOR_SIZE=24
 XKB_DEFAULT_LAYOUT=us
 XDG_CURRENT_DESKTOP=labwc:wlroots
+NO_AT_BRIDGE=1
 END
 
 cat > /etc/xdg/labwc/autostart <<'END'
@@ -159,7 +160,7 @@ cat > /etc/xdg/waybar-cascadia/config.jsonc <<'END'
     },
     "custom/rotate": {
         "exec": "if [ -e /run/rotation-lock ]; then echo \uf023; else echo \uf2f1; fi",
-        "interval": 2,
+        "signal": 8,
         "tooltip": false,
         "on-click": "rotation-lock toggle",
         "exec-on-event": true
@@ -467,6 +468,7 @@ if ! pidof seatd >/dev/null; then
     n=0; while [ ! -S /run/seatd.sock ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
 fi
 export LIBSEAT_BACKEND=seatd
+export NO_AT_BRIDGE=1
 # the way out from the glass (stage 2 starts it; an image from before it
 # did not)
 if [ -x /usr/local/bin/task-killer ] && ! pidof task-killer >/dev/null; then

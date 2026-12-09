@@ -124,9 +124,8 @@ static int is_touch(int fd)
 #define HOME_TAP_GAP_MS 800	/* each within this of the one before */
 #define TASK_KILLER "/usr/local/bin/task-killer"
 
-/* task-killer's window: SIGUSR1 to the running one, or one started with it
- * open */
-static void task_killer(void)
+/* Send sig to every process whose /proc/<pid>/comm matches target; returns count. */
+static int signal_comm(const char *target, int sig)
 {
 	DIR *d = opendir("/proc");
 	struct dirent *e;
@@ -146,11 +145,19 @@ static void task_killer(void)
 		close(fd);
 		if (n > 0 && comm[n - 1] == '\n')
 			comm[n - 1] = 0;
-		if (!strcmp(comm, "task-killer") && !kill(atoi(e->d_name), SIGUSR1))
-			sent = 1;
+		if (!strcmp(comm, target) && !kill(atoi(e->d_name), sig))
+			sent++;
 	}
 	if (d)
 		closedir(d);
+	return sent;
+}
+
+/* task-killer's window: SIGUSR1 to the running one, or one started with it
+ * open */
+static void task_killer(void)
+{
+	int sent = signal_comm("task-killer", SIGUSR1);
 	if (!sent && !access(TASK_KILLER, X_OK)) {
 		pid_t c = fork();
 
@@ -192,6 +199,8 @@ static void rotation_lock(int off, int max)
 		unlink(LOCK);
 	}
 	fprintf(stderr, "rotation lock %s\n", on ? "on" : "off");
+	signal_comm("waybar", SIGRTMIN + 8);
+	signal_comm("autorotate", SIGUSR1);
 	if (off || max <= 0 || level <= 0)
 		return;
 	for (int i = 0; i < (on ? 1 : 2); i++) {
@@ -382,10 +391,13 @@ int main(void)
 				touch = find(is_touch, tpath, sizeof(tpath));
 				if (touch >= 0)
 					ioctl(touch, EVIOCGRAB, 1);
-			} else if (touch >= 0) {
-				ioctl(touch, EVIOCGRAB, 0);
-				close(touch);
-				touch = -1;
+			} else {
+				if (touch >= 0) {
+					ioctl(touch, EVIOCGRAB, 0);
+					close(touch);
+					touch = -1;
+				}
+				signal_comm("autorotate", SIGUSR1);
 			}
 		} else if (ev.type == EV_SW && ev.code == SW_MUTE_DEVICE) {
 			backlight_mode = ev.value == SWITCH_BACKLIGHT;
