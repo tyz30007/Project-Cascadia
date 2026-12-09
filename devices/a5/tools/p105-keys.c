@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <stdint.h>
 #include <sound/asound.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -118,10 +119,11 @@ static int is_touch(int fd)
 }
 
 #define STEP 64		/* of 0..2047; 64 is about 1 nit, the bottom */
-#define DIM_LEVEL 256	/* ~5 nits: saves ~135 mA when idle before full blank */
+#define DIM_LEVEL 640	/* just above iOS 5-nit floor (~590): readable, still saves ~130 mA */
 #define DEFAULT_DIM_SEC 120
 #define DEFAULT_BLANK_SEC 300
 #define IDLE_CFG "/etc/cascadia/idle-timeout"
+#define DIM_STATE "/run/p105-dim-saved"
 
 static void run_standby(const char *action)
 {
@@ -144,14 +146,14 @@ static void run_standby(const char *action)
 }
 
 /* Read optional /etc/cascadia/idle-timeout: "dim_sec blank_sec" or "blank_sec" (0 = off). */
-static void load_idle_cfg(long *dim_ms, long *blank_ms)
+static void load_idle_cfg(int64_t *dim_ms, int64_t *blank_ms)
 {
 	FILE *f;
 	long a = -1, b = -1;
 	int n;
 
-	*dim_ms = DEFAULT_DIM_SEC * 1000L;
-	*blank_ms = DEFAULT_BLANK_SEC * 1000L;
+	*dim_ms = DEFAULT_DIM_SEC * 1000LL;
+	*blank_ms = DEFAULT_BLANK_SEC * 1000LL;
 	f = fopen(IDLE_CFG, "r");
 	if (!f)
 		return;
@@ -162,12 +164,12 @@ static void load_idle_cfg(long *dim_ms, long *blank_ms)
 			*dim_ms = 0;
 			*blank_ms = 0;
 		} else {
-			*blank_ms = a * 1000L;
-			*dim_ms = (a / 2) * 1000L;
+			*blank_ms = a * 1000LL;
+			*dim_ms = (a / 2) * 1000LL;
 		}
 	} else if (n == 2) {
-		*dim_ms = a > 0 ? a * 1000L : 0;
-		*blank_ms = b > 0 ? b * 1000L : 0;
+		*dim_ms = a > 0 ? a * 1000LL : 0;
+		*blank_ms = b > 0 ? b * 1000LL : 0;
 	}
 }
 
@@ -240,12 +242,39 @@ static void task_killer(void)
 	fprintf(stderr, "home x%d: task-killer %s\n", HOME_TAPS, sent ? "signalled" : "started");
 }
 
-static long now_ms(void)
+static int64_t now_ms(void)
 {
 	struct timespec t;
 
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	return t.tv_sec * 1000L + t.tv_nsec / 1000000;
+	return (int64_t)t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+static void wr_file_int(const char *f, int v)
+{
+	char b[16];
+	int fd = open(f, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+	if (fd < 0)
+		return;
+	snprintf(b, sizeof(b), "%d\n", v);
+	if (write(fd, b, strlen(b)) < 0)
+		perror(f);
+	close(fd);
+}
+
+static void restore_dim_brightness(int *dimmed, int *saved_level)
+{
+	int lvl = *saved_level;
+
+	if (lvl <= 0)
+		lvl = rd_int(DIM_STATE);
+	if (lvl > 0)
+		wr_int(BL "brightness", lvl);
+	unlink(DIM_STATE);
+	*dimmed = 0;
+	if (lvl > 0)
+		*saved_level = lvl;
 }
 
 /*
@@ -397,10 +426,12 @@ int main(void)
 	struct input_event ev;
 	unsigned long sw[BITS(SW_CNT)] = { 0 };
 	int keys, touch = -1, max, level, saved_level = -1, off = 0, dimmed = 0, backlight_mode;
-	long home = 0;		/* when Home went down, while it is held and has not acted */
-	long last_tap = 0;	/* when Home last went down */
+	int64_t home = 0;	/* when Home went down, while it is held and has not acted */
+	int64_t last_tap = 0;	/* when Home last went down */
 	int taps = 0;		/* presses of it in a row, each within HOME_TAP_GAP_MS */
-	long dim_ms = 0, blank_ms = 0, last_act = 0;
+	int64_t dim_ms = 0, blank_ms = 0, last_act = 0;
+
+	setvbuf(stderr, NULL, _IOLBF, 0);
 
 	for (int tries = 0; (keys = find(is_buttons, path, sizeof(path))) < 0; tries++) {
 		if (tries == 30) {
@@ -421,19 +452,28 @@ int main(void)
 	if (max <= 0 || level < 0)
 		fprintf(stderr, "p105-keys: no backlight at " BL "\n");
 	load_idle_cfg(&dim_ms, &blank_ms);
-	fprintf(stderr, "idle timeout: dim %ld s, blank %ld s (%s)\n",
-		dim_ms / 1000L, blank_ms / 1000L, IDLE_CFG);
+	fprintf(stderr, "idle timeout: dim %lld s, blank %lld s (%s)\n",
+		(long long)(dim_ms / 1000LL), (long long)(blank_ms / 1000LL), IDLE_CFG);
+
+	/* Recover pre-dim brightness if a prior instance was restarted while dimmed */
+	if (access(DIM_STATE, F_OK) == 0) {
+		saved_level = rd_int(DIM_STATE);
+		if (saved_level > 0)
+			dimmed = 1;
+	}
 
 	touch = open_touch_nonblock();
 	off = (rd_int(BL "bl_power") > 0) ? 1 : 0;
 	if (off && touch >= 0)
 		ioctl(touch, EVIOCGRAB, 1);
+	if (off && dimmed)
+		restore_dim_brightness(&dimmed, &saved_level);
 	last_act = now_ms();
 
 	for (;;) {
 		struct pollfd pfds[2];
 		int nfds = 1, timeout = -1, r;
-		long now = now_ms();
+		int64_t now = now_ms();
 
 		pfds[0].fd = keys;
 		pfds[0].events = POLLIN;
@@ -447,7 +487,7 @@ int main(void)
 		}
 
 		if (home) {
-			long left = home + HOME_HOLD_MS - now;
+			int64_t left = home + HOME_HOLD_MS - now;
 			if (left < 0)
 				left = 0;
 			if (timeout < 0 || left < timeout)
@@ -455,14 +495,14 @@ int main(void)
 		}
 		if (!off && max > 0) {
 			if (dim_ms > 0 && !dimmed) {
-				long left = last_act + dim_ms - now;
+				int64_t left = last_act + dim_ms - now;
 				if (left < 0)
 					left = 0;
 				if (timeout < 0 || left < timeout)
 					timeout = (int)left;
 			}
 			if (blank_ms > 0) {
-				long left = last_act + blank_ms - now;
+				int64_t left = last_act + blank_ms - now;
 				if (left < 0)
 					left = 0;
 				if (timeout < 0 || left < timeout)
@@ -505,9 +545,7 @@ int main(void)
 			} else if (got && !off) {
 				last_act = now;
 				if (dimmed) {
-					dimmed = 0;
-					if (saved_level > 0)
-						wr_int(BL "brightness", saved_level);
+					restore_dim_brightness(&dimmed, &saved_level);
 					fprintf(stderr, "idle: undimmed on touch (%d)\n", saved_level);
 				}
 			}
@@ -518,20 +556,27 @@ int main(void)
 			if (blank_ms > 0 && now - last_act >= blank_ms) {
 				off = 1;
 				wr_int(BL "bl_power", 4);
+				/* Restore pre-dim brightness while bl_power=4 keeps WLED off,
+				 * so any wake path (Hold, Home, or p105-standby wake) comes
+				 * back at full brightness. */
+				if (dimmed)
+					restore_dim_brightness(&dimmed, &saved_level);
 				if (touch < 0)
 					touch = open_touch_nonblock();
 				if (touch >= 0)
 					ioctl(touch, EVIOCGRAB, 1);
 				run_standby("enter");
-				fprintf(stderr, "idle: blanked after %ld s -> standby\n", blank_ms / 1000L);
+				fprintf(stderr, "idle: blanked after %lld s -> standby\n",
+					(long long)(blank_ms / 1000LL));
 			} else if (dim_ms > 0 && !dimmed && now - last_act >= dim_ms) {
 				int cur = rd_int(BL "brightness");
 				if (cur > DIM_LEVEL) {
 					saved_level = cur;
+					wr_file_int(DIM_STATE, cur);
 					wr_int(BL "brightness", DIM_LEVEL);
 					dimmed = 1;
-					fprintf(stderr, "idle: dimmed %d -> %d after %ld s\n",
-						cur, DIM_LEVEL, dim_ms / 1000L);
+					fprintf(stderr, "idle: dimmed %d -> %d after %lld s\n",
+						cur, DIM_LEVEL, (long long)(dim_ms / 1000LL));
 				} else {
 					dimmed = 1;
 					saved_level = cur;
@@ -547,11 +592,8 @@ int main(void)
 		/* Any real button press refreshes activity when awake */
 		if (!off && ev.type == EV_KEY && ev.value) {
 			last_act = now;
-			if (dimmed) {
-				dimmed = 0;
-				if (saved_level > 0)
-					wr_int(BL "brightness", saved_level);
-			}
+			if (dimmed)
+				restore_dim_brightness(&dimmed, &saved_level);
 		}
 
 		if (ev.type == EV_KEY && ev.value && (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) &&
@@ -574,6 +616,8 @@ int main(void)
 			off = !off;
 			if (off) {
 				wr_int(BL "bl_power", 4);	/* FB_BLANK_POWERDOWN */
+				if (dimmed)
+					restore_dim_brightness(&dimmed, &saved_level);
 				if (touch < 0)
 					touch = open_touch_nonblock();
 				if (touch >= 0)
@@ -582,11 +626,9 @@ int main(void)
 				fprintf(stderr, "hold: screen off -> standby\n");
 			} else {
 				run_standby("exit");
-				if (dimmed && saved_level > 0) {
-					dimmed = 0;
-					wr_int(BL "brightness", saved_level);
-				}
 				wr_int(BL "bl_power", 0);	/* UNBLANK */
+				if (dimmed || access(DIM_STATE, F_OK) == 0)
+					restore_dim_brightness(&dimmed, &saved_level);
 				if (touch >= 0)
 					ioctl(touch, EVIOCGRAB, 0);
 				last_act = now;
@@ -598,7 +640,7 @@ int main(void)
 			fprintf(stderr, "side switch %d: the buttons set the %s\n", ev.value,
 				backlight_mode ? "backlight" : "volume");
 		} else if (ev.type == EV_KEY && ev.code == KEY_HOMEPAGE && ev.value != 2) {
-			long t = now_ms();
+			int64_t t = now_ms();
 
 			home = 0;
 			if (!ev.value)
@@ -608,11 +650,9 @@ int main(void)
 				off = 0;
 				taps = 0;
 				run_standby("exit");
-				if (dimmed && saved_level > 0) {
-					dimmed = 0;
-					wr_int(BL "brightness", saved_level);
-				}
 				wr_int(BL "bl_power", 0);
+				if (dimmed || access(DIM_STATE, F_OK) == 0)
+					restore_dim_brightness(&dimmed, &saved_level);
 				if (touch >= 0)
 					ioctl(touch, EVIOCGRAB, 0);
 				last_act = t;
