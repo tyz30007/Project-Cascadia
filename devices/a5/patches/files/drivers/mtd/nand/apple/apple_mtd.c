@@ -48,8 +48,8 @@
 #include "apple_mtd_classify.h"
 
 #define AMTD_RESERVED_USAGE	0xbff0
-#define AMTD_MAX_BATCH		16	/* pages per program call */
-#define AMTD_RCACHE_SLOTS	4	/* 4 x 16 KiB page read cache for UBIFS 4 KiB nodes */
+#define AMTD_MAX_BATCH		16	/* pages per program/scan batch */
+#define AMTD_RCACHE_MAX		64	/* up to 64 x 16 KiB (1 MiB) page read cache */
 
 static char *p_area = "";
 module_param_named(mtd_area, p_area, charp, 0644);
@@ -75,6 +75,15 @@ static bool p_verify = true;
 module_param_named(mtd_verify, p_verify, bool, 0644);
 MODULE_PARM_DESC(mtd_verify, "Read back every programmed page and compare it");
 
+static unsigned int p_rcache_slots = 64;
+module_param_named(mtd_rcache_slots, p_rcache_slots, uint, 0644);
+MODULE_PARM_DESC(mtd_rcache_slots, "Active 16 KiB page read-cache slots (0..64, default 64)");
+
+static u64 p_rcache_hits;
+static u64 p_rcache_misses;
+module_param_named(rcache_hits, p_rcache_hits, ullong, 0644);
+module_param_named(rcache_misses, p_rcache_misses, ullong, 0644);
+
 struct amtd_rcache_slot {
 	bool valid;
 	u32 eb;
@@ -97,12 +106,14 @@ struct amtd {
 	bool writable;
 	bool ftl_area;
 	bool ubi_only;			/* writable only over blank or UBI blocks */
+	bool fast_scan;			/* ubi-fast: scan anchor + strided sample, lazy isbad */
 	u8 *buf;			/* AMTD_MAX_BATCH pages */
 	u8 *meta;			/* SFTL_META_PAGE per page */
 	u8 *vbuf, *vmeta;		/* read-back */
-	u8 *rcache_buf;			/* AMTD_RCACHE_SLOTS * SFTL_PAGE_SIZE */
-	struct amtd_rcache_slot rcache[AMTD_RCACHE_SLOTS];
+	u8 *rcache_buf;			/* AMTD_RCACHE_MAX * SFTL_PAGE_SIZE */
+	struct amtd_rcache_slot rcache[AMTD_RCACHE_MAX];
 	u64 rcache_age;
+	unsigned int rcache_last_active;
 };
 
 static struct amtd *amtd_attached;
@@ -173,23 +184,47 @@ static void amtd_rcache_invalidate_eb(struct amtd *m, u32 eb)
 {
 	int i;
 
-	for (i = 0; i < AMTD_RCACHE_SLOTS; i++)
+	for (i = 0; i < AMTD_RCACHE_MAX; i++)
 		if (m->rcache[i].valid && m->rcache[i].eb == eb)
 			m->rcache[i].valid = false;
 }
 
-/* Read one page through the 4-slot LRU cache (caller holds m->lock).
+static void amtd_rcache_invalidate_all(struct amtd *m)
+{
+	int i;
+
+	for (i = 0; i < AMTD_RCACHE_MAX; i++)
+		m->rcache[i].valid = false;
+}
+
+/* Read one page through the tunable LRU cache (caller holds m->lock).
  * Clean pages (ret == 0) are cached; bitflip (ret > 0) and error pages are not. */
 static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **out_buf)
 {
+	unsigned int active = min_t(unsigned int, READ_ONCE(p_rcache_slots), AMTD_RCACHE_MAX);
 	struct amtd_rcache_slot *victim = &m->rcache[0];
-	int i, ret;
+	unsigned int i;
+	int ret;
 
-	for (i = 0; i < AMTD_RCACHE_SLOTS; i++) {
+	if (active != m->rcache_last_active) {
+		amtd_rcache_invalidate_all(m);
+		m->rcache_last_active = active;
+	}
+	if (!active) {
+		p_rcache_misses++;
+		ret = amtd_read_page(m, eb, page, m->buf, m->meta);
+		if (ret < 0)
+			return ret;
+		*out_buf = m->buf;
+		return ret;
+	}
+
+	for (i = 0; i < active; i++) {
 		struct amtd_rcache_slot *s = &m->rcache[i];
 
 		if (s->valid && s->eb == eb && s->page == page) {
 			s->age = ++m->rcache_age;
+			p_rcache_hits++;
 			*out_buf = s->data;
 			return 0;
 		}
@@ -199,6 +234,7 @@ static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **ou
 			victim = s;
 	}
 
+	p_rcache_misses++;
 	victim->valid = false;
 	ret = amtd_read_page(m, eb, page, victim->data, m->meta);
 	if (ret < 0)
@@ -393,11 +429,21 @@ static bool amtd_wanted(bool ftl_area, u32 block, u16 usage)
 	return usage == AMTD_RESERVED_USAGE;
 }
 
+static bool amtd_want_fast_check(u32 eb, u32 neb)
+{
+	/* Check all first 64 PEBs (fastmap anchor + layout vol across all 4 banks),
+	 * 4 consecutive PEBs (all 4 banks, both buses) every 64 PEBs, and the last 16 PEBs. */
+	return eb < 64 || (neb > 16 && eb >= neb - 16) || (eb & 63) < 4;
+}
+
 static int amtd_build_map(struct amtd *m)
 {
 	struct sftl *fs;
-	u32 bank, block, n = 0, total = 0, foreign = 0, ubi = 0;
-	u8 st;
+	struct apple_ppn_read_req batch[AMTD_MAX_BATCH];
+	u32 batch_eb[AMTD_MAX_BATCH];
+	u32 bank, block, n = 0, total = 0, foreign = 0, ubi = 0, checked = 0;
+	u32 eb, bcnt = 0, i;
+	bool lazy_isbad = !m->writable || m->fast_scan;
 	int ret;
 
 	fs = kvzalloc(sizeof(*fs), GFP_KERNEL);
@@ -423,36 +469,68 @@ static int amtd_build_map(struct amtd *m)
 	m->eb_block = kcalloc(total, sizeof(*m->eb_block), GFP_KERNEL);
 	m->eb_bank = kcalloc(total, sizeof(*m->eb_bank), GFP_KERNEL);
 	m->bad = bitmap_zalloc(total, GFP_KERNEL);
-	if (!m->writable)
+	if (lazy_isbad)
 		m->bad_checked = bitmap_zalloc(total, GFP_KERNEL);
-	if (!m->eb_block || !m->eb_bank || !m->bad || (!m->writable && !m->bad_checked)) {
+	if (!m->eb_block || !m->eb_bank || !m->bad || (lazy_isbad && !m->bad_checked)) {
 		ret = -ENOMEM;
 		goto out;
 	}
-	/*
-	 * Block by block across the banks: neighbouring eraseblocks on both buses.
-	 * On read-only attach (e.g. the kexec loader), skip the 4k-block page-0
-	 * scan and probe bad blocks lazily in amtd_isbad(): UBI fastmap only
-	 * touches its anchor PEBs, saving ~8 s at boot without weakening the
-	 * writable mtd_confirm=ubi-only safety scan.
-	 */
+	/* Block by block across the banks: neighbouring eraseblocks alternate buses. */
 	for (block = 0; block < SFTL_BLOCKS && n < total; block++)
 		for (bank = 0; bank < SFTL_BANKS && n < total; bank++) {
 			if (!amtd_wanted(m->ftl_area, block, fs->usage[bank][block]))
 				continue;
 			m->eb_block[n] = block;
 			m->eb_bank[n] = bank;
-			if (!m->writable) {
-				n++;
+			n++;
+		}
+	m->neb = n;
+
+	if (!m->writable) {
+		pr_info("apple_mtd: mapped %u blocks read-only (lazy bad-block check)\n", n);
+		goto out;
+	}
+
+	/*
+	 * Scan page 0 using dual-bus overlapped batches (AMTD_MAX_BATCH pages =
+	 * both buses active in parallel).  In ubi-fast mode, check the first 64
+	 * PEBs + strided/tail sample across all 4 banks and probe remaining bad
+	 * blocks lazily in amtd_isbad().
+	 */
+	for (eb = 0; eb <= n; eb++) {
+		if (eb < n) {
+			if (m->fast_scan && !amtd_want_fast_check(eb, n))
 				continue;
-			}
-			st = 0;
-			ret = apple_ppn_read_page(m->ppn, bank, block, 0, m->slc, m->buf, m->meta, &st);
-			switch (amtd_classify(ret, st, m->buf)) {
+			batch_eb[bcnt] = eb;
+			batch[bcnt] = (struct apple_ppn_read_req) {
+				.bank = m->eb_bank[eb],
+				.block = m->eb_block[eb],
+				.page = 0,
+				.slc = m->slc,
+				.data = m->buf + bcnt * SFTL_PAGE_SIZE,
+				.meta = m->meta + bcnt * SFTL_META_PAGE,
+			};
+			bcnt++;
+			if (bcnt < AMTD_MAX_BATCH)
+				continue;
+		}
+		if (!bcnt)
+			break;
+		ret = apple_ppn_read_batch(m->ppn, batch, bcnt);
+		if (ret)
+			goto out;
+		for (i = 0; i < bcnt; i++) {
+			u32 idx = batch_eb[i];
+
+			if (m->bad_checked)
+				set_bit(idx, m->bad_checked);
+			checked++;
+			switch (amtd_classify(batch[i].ret, batch[i].status, batch[i].data)) {
 			case AMTD_P0_BAD:
-				pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n", bank,
-					block, ret, st);
-				set_bit(n, m->bad);
+				pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n",
+					m->eb_bank[idx], m->eb_block[idx], batch[i].ret,
+					batch[i].status);
+				set_bit(idx, m->bad);
 				break;
 			case AMTD_P0_FOREIGN:
 				foreign++;
@@ -463,21 +541,18 @@ static int amtd_build_map(struct amtd *m)
 			case AMTD_P0_BLANK:
 				break;
 			}
-			ret = 0;
-			n++;
 		}
-	m->neb = n;
-	if (!m->writable) {
-		pr_info("apple_mtd: mapped %u blocks read-only (lazy bad-block check)\n", n);
-	} else {
-		pr_info("apple_mtd: page 0 of %u blocks: %u UBI, %u other data, %u blank, %u bad\n",
-			n, ubi, foreign, n - ubi - foreign - (u32)bitmap_weight(m->bad, n),
-			(u32)bitmap_weight(m->bad, n));
-		if (m->ubi_only && foreign) {
-			pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=ubi-only refuses to write; erase-ios is the install's\n",
-			       foreign);
-			ret = -EPERM;
-		}
+		bcnt = 0;
+	}
+
+	pr_info("apple_mtd: page 0 of %u/%u blocks (%s): %u UBI, %u other data, %u blank, %u bad\n",
+		checked, n, m->fast_scan ? "ubi-fast dual-bus" : "dual-bus",
+		ubi, foreign, checked - ubi - foreign - (u32)bitmap_weight(m->bad, n),
+		(u32)bitmap_weight(m->bad, n));
+	if (m->ubi_only && foreign) {
+		pr_err("apple_mtd: %u blocks hold data that is not UBI's (iOS?): mtd_confirm=%s refuses to write; erase-ios is the install's\n",
+		       foreign, p_confirm);
+		ret = -EPERM;
 	}
 out:
 	sftl_exit(fs);
@@ -545,9 +620,10 @@ static int amtd_attach(void)
 		ret = -EPERM;
 		goto err;
 	}
-	m->ubi_only = sysfs_streq(p_confirm, "ubi-only");
+	m->fast_scan = sysfs_streq(p_confirm, "ubi-fast");
+	m->ubi_only = m->fast_scan || sysfs_streq(p_confirm, "ubi-only");
 	if (m->writable && m->ftl_area && !m->ubi_only && !sysfs_streq(p_confirm, "erase-ios")) {
-		pr_err("apple_mtd: writing Apple's FTL area erases iOS: needs mtd_confirm=erase-ios (install) or ubi-only (an existing UBI)\n");
+		pr_err("apple_mtd: writing Apple's FTL area erases iOS: needs mtd_confirm=erase-ios (install) or ubi-only/ubi-fast (an existing UBI)\n");
 		ret = -EPERM;
 		goto err;
 	}
@@ -555,13 +631,14 @@ static int amtd_attach(void)
 	m->meta = kmalloc(AMTD_MAX_BATCH * SFTL_META_PAGE, GFP_KERNEL);
 	m->vbuf = vmalloc(SFTL_PAGE_SIZE);
 	m->vmeta = kmalloc(SFTL_META_PAGE, GFP_KERNEL);
-	m->rcache_buf = vmalloc(AMTD_RCACHE_SLOTS * SFTL_PAGE_SIZE);
+	m->rcache_buf = vmalloc(AMTD_RCACHE_MAX * SFTL_PAGE_SIZE);
 	if (!m->buf || !m->meta || !m->vbuf || !m->vmeta || !m->rcache_buf) {
 		ret = -ENOMEM;
 		goto err;
 	}
-	for (ret = 0; ret < AMTD_RCACHE_SLOTS; ret++)
+	for (ret = 0; ret < AMTD_RCACHE_MAX; ret++)
 		m->rcache[ret].data = m->rcache_buf + ret * SFTL_PAGE_SIZE;
+	m->rcache_last_active = min_t(unsigned int, READ_ONCE(p_rcache_slots), AMTD_RCACHE_MAX);
 	ret = amtd_build_map(m);
 	if (ret)
 		goto err;

@@ -27,9 +27,22 @@ void apple_ppn_put(struct apple_ppn *ppn);
 bool apple_ppn_write_allowed(struct apple_ppn *ppn);
 void apple_ppn_geometry(struct apple_ppn *ppn, struct apple_ppn_geo *geo);
 
+struct apple_ppn_read_req {
+	unsigned int bank;
+	unsigned int block;
+	unsigned int page;
+	bool slc;
+	u8 *data;
+	u8 *meta;
+	u8 status;
+	int ret;
+};
+
 int apple_ppn_read_page(struct apple_ppn *ppn, unsigned int bank,
 			unsigned int block, unsigned int page, bool slc,
 			u8 *data, u8 *meta, u8 *status);
+int apple_ppn_read_batch(struct apple_ppn *ppn,
+			 struct apple_ppn_read_req *reqs, unsigned int n);
 int apple_ppn_erase(struct apple_ppn *ppn, unsigned int bank,
 		    unsigned int block);
 int apple_ppn_program(struct apple_ppn *ppn, const struct sftl_prog *pages,

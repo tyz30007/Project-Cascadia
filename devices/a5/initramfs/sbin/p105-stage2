@@ -444,6 +444,7 @@ p105_down() {
     kill -TERM -1 2>/dev/null
     "$B" sleep 2
     kill -KILL -1 2>/dev/null
+    "$B" sleep 1
     "$B" sync
     # A local root closes its journal; nothing is left running to write to it.
     # UBIFS as well as ext4: without the remount every power-off left the UBI
@@ -451,7 +452,14 @@ p105_down() {
     # recovery needed", 2026-12-05) -- and the read-only kexec loader had to
     # replay the journal in RAM each time to read /boot.
     case "$ROOTTYPE" in
-        ext4|ubifs) "$B" mount -o remount,ro / || msg "P105: / did not go read-only" ;;
+        ext4|ubifs) "$B" mount -o remount,ro / || {
+            for _i in 1 2 3 4; do
+                "$B" sleep 1
+                "$B" sync
+                "$B" mount -o remount,ro / && break
+            done
+            "$B" grep -qE ' / (ext4|ubifs) ro(,|$)' /proc/mounts || msg "P105: / did not go read-only"
+        } ;;
     esac
     "$B" "$2" -f
 }

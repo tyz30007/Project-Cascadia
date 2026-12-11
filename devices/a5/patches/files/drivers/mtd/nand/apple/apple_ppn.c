@@ -132,6 +132,19 @@ static bool allow_write;
 module_param(allow_write, bool, 0444);
 MODULE_PARM_DESC(allow_write, "Permit program and erase operations");
 
+static unsigned int read_if_ctrl;
+module_param(read_if_ctrl, uint, 0644);
+MODULE_PARM_DESC(read_if_ctrl, "Override IF_CTRL read timing fields (dc,rs,rh) for reads only (0 = default)");
+
+static u64 read_stats_pages;
+static u64 read_stats_tr_ns;
+static u64 read_stats_pio_ns;
+static u64 read_stats_total_ns;
+module_param(read_stats_pages, ullong, 0644);
+module_param(read_stats_tr_ns, ullong, 0644);
+module_param(read_stats_pio_ns, ullong, 0644);
+module_param(read_stats_total_ns, ullong, 0644);
+
 #if defined(CONFIG_APPLE_PPN_FAULT_INJECT) && !defined(SFTL_NO_WRITE)
 #define PPN_INJECT	1
 /*
@@ -785,11 +798,18 @@ static int ppn_bringup(struct apple_ppn *p)
 	bbt_bytes = DIV_ROUND_UP(p->geo.blocks, 8);
 	for (n = 0; n < NBUS; n++) {
 		for (c = 0; c < NCAU; c++) {
+			unsigned int b, ones = 0;
+
 			ret = get_feature(&p->bus[n], FEAT_BAD_BLOCK | c << 8, buf, bbt_bytes);
 			if (ret) {
 				dev_err(p->dev, "bus %u cau %u: bad-block table: %d\n", n, c, ret);
 				goto out;
 			}
+			for (b = 0; b < p->geo.blocks; b++)
+				if (buf[b >> 3] & BIT(b & 7))
+					ones++;
+			dev_info(p->dev, "bus %u cau %u: hw BBT %u/%u bits set (0s=%u)\n",
+				 n, c, ones, p->geo.blocks, p->geo.blocks - ones);
 		}
 	}
 out:
@@ -797,35 +817,108 @@ out:
 	return ret;
 }
 
-static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int block,
-			  unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
+static inline u32 bus_read_if_ctrl(const struct ppn_bus *b)
 {
-	const struct ppn_bus *b = &p->bus[bank & 1];
-	u8 st;
+	u32 v = READ_ONCE(read_if_ctrl);
+
+	if (!v)
+		return b->if_ctrl;
+	/* Only override read timing fields (dc, rs, rh); always keep proven write fields. */
+	return (v & 0xfff00u) | (b->if_ctrl & 0x000ffu);
+}
+
+static int read_start(const struct apple_ppn *p, const struct ppn_bus *b,
+		      unsigned int bank, unsigned int block, unsigned int page,
+		      bool slc)
+{
 	int ret;
 
 	bus_soft_reset(b);
 	ce_select(b);
 	clear_events(b);
 	ret = cmd_read_full(b, make_row(p, bank >> 1, block, page, slc));
-	if (!ret)
-		ret = op_status(b, &st);
-	if (ret)
-		goto out;
+	if (!ret) {
+		wr(b, C_CMD, OP_RAW_STATUS);
+		wr(b, C_RW_CTRL, RW_CMD1 | RW_CMD2);
+		ret = wait_phase(b, RW_CMD1 | RW_CMD2);
+	}
+	if (ret) {
+		ce_deselect(b);
+		bus_soft_reset(b);
+		return ret;
+	}
+	poll_start(b);
+	return 0;
+}
+
+static int read_finish(const struct ppn_bus *b, u8 *data, u8 *meta, u8 *status,
+		       u64 *pio_ns)
+{
+	u8 st = poll_finish(b);
+	int ret = 0;
+
 	*status = st;
 	/* The package has committed to the data; a general error ends it here. */
 	if (!(st & ST_GENERAL_ERR)) {
+		ktime_t t0 = ktime_get();
 		unsigned int u;
 
+		if (READ_ONCE(read_if_ctrl))
+			wr(b, C_IF_CTRL, bus_read_if_ctrl(b));
 		ret = cmd_only(b, OP_DATA_OUT);
 		for (u = 0; !ret && u < SFTL_LBAS_PER_PAGE; u++)
 			ret = rx_unit(b, data + u * SFTL_LBA_SIZE, meta + u * SFTL_META_LBA);
 		if (!ret)
 			ret = cmd_only(b, OP_END);
+		if (pio_ns)
+			*pio_ns = ktime_to_ns(ktime_sub(ktime_get(), t0));
+	}
+	ce_deselect(b);
+	bus_soft_reset(b);
+	return ret;
+}
+
+static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int block,
+			  unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
+{
+	const struct ppn_bus *b = &p->bus[bank & 1];
+	ktime_t t_all, t_tr;
+	u64 pio_ns = 0;
+	u8 st;
+	int ret;
+
+	t_all = ktime_get();
+	bus_soft_reset(b);
+	ce_select(b);
+	clear_events(b);
+	t_tr = ktime_get();
+	ret = cmd_read_full(b, make_row(p, bank >> 1, block, page, slc));
+	if (!ret)
+		ret = op_status(b, &st);
+	read_stats_tr_ns += ktime_to_ns(ktime_sub(ktime_get(), t_tr));
+	if (ret)
+		goto out;
+	*status = st;
+	/* The package has committed to the data; a general error ends it here. */
+	if (!(st & ST_GENERAL_ERR)) {
+		ktime_t t_pio = ktime_get();
+		unsigned int u;
+
+		if (READ_ONCE(read_if_ctrl))
+			wr(b, C_IF_CTRL, bus_read_if_ctrl(b));
+		ret = cmd_only(b, OP_DATA_OUT);
+		for (u = 0; !ret && u < SFTL_LBAS_PER_PAGE; u++)
+			ret = rx_unit(b, data + u * SFTL_LBA_SIZE, meta + u * SFTL_META_LBA);
+		if (!ret)
+			ret = cmd_only(b, OP_END);
+		pio_ns = ktime_to_ns(ktime_sub(ktime_get(), t_pio));
 	}
 out:
 	ce_deselect(b);
 	bus_soft_reset(b);
+	read_stats_pio_ns += pio_ns;
+	read_stats_total_ns += ktime_to_ns(ktime_sub(ktime_get(), t_all));
+	read_stats_pages++;
 	return ret;
 }
 
@@ -858,6 +951,128 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_ppn_read_page);
+
+/*
+ * Read a batch of pages, overlapping the two NAND buses (bus 0 and bus 1) so
+ * each bus's array read (tR) runs behind the other bus's PIO transfer.
+ * Any page hitting a general error or timeout is retried via apple_ppn_read_page().
+ */
+int apple_ppn_read_batch(struct apple_ppn *p, struct apple_ppn_read_req *reqs, unsigned int n)
+{
+	unsigned int i, next[NBUS] = { 0, 0 }, count[NBUS] = { 0, 0 };
+	struct apple_ppn_read_req *busy[NBUS] = { NULL, NULL };
+	ktime_t started[NBUS] = { 0, 0 };
+	bool need_retry = false;
+	int ret = 0;
+
+	if (!n)
+		return 0;
+	for (i = 0; i < n; i++) {
+		reqs[i].status = 0;
+		reqs[i].ret = -EIO;
+		count[reqs[i].bank & 1]++;
+	}
+
+	mutex_lock(&p->lock);
+	if (p->gone) {
+		mutex_unlock(&p->lock);
+		return -ENODEV;
+	}
+
+	while (!ret && (next[0] < count[0] || next[1] < count[1] || busy[0] || busy[1])) {
+		bool progress = false;
+
+		/* Kick off any idle bus first so both buses overlap tR. */
+		for (i = 0; i < NBUS; i++) {
+			const struct ppn_bus *b = &p->bus[i];
+			unsigned int k, seen = 0;
+
+			if (busy[i] || next[i] >= count[i])
+				continue;
+			for (k = 0; k < n; k++) {
+				if ((reqs[k].bank & 1) != i)
+					continue;
+				if (seen++ == next[i])
+					break;
+			}
+			ret = read_start(p, b, reqs[k].bank, reqs[k].block,
+					 reqs[k].page, reqs[k].slc);
+			if (ret) {
+				reqs[k].ret = ret;
+				need_retry = true;
+				break;
+			}
+			busy[i] = &reqs[k];
+			started[i] = ktime_get();
+			next[i]++;
+			progress = true;
+		}
+		if (ret)
+			break;
+
+		/* Drain whichever bus has finished its array read. */
+		for (i = 0; i < NBUS; i++) {
+			const struct ppn_bus *b = &p->bus[i];
+			u64 pio_ns = 0;
+			int r;
+
+			if (!busy[i])
+				continue;
+			if (!poll_ready(b)) {
+				if (ktime_us_delta(ktime_get(), started[i]) > WAIT_STATUS_US) {
+					dev_warn(p->dev, "read_batch timeout bus %u\n", i);
+					busy[i]->ret = -ETIMEDOUT;
+					need_retry = true;
+					ret = -ETIMEDOUT;
+				}
+				continue;
+			}
+			read_stats_tr_ns += ktime_to_ns(ktime_sub(ktime_get(), started[i]));
+			r = read_finish(b, busy[i]->data, busy[i]->meta,
+					&busy[i]->status, &pio_ns);
+			read_stats_pio_ns += pio_ns;
+			read_stats_total_ns += ktime_to_ns(ktime_sub(ktime_get(), started[i]));
+			read_stats_pages++;
+			if (r || (busy[i]->status & ST_GENERAL_ERR)) {
+				busy[i]->ret = r ? r : -EIO;
+				need_retry = true;
+				ret = busy[i]->ret;
+			} else {
+				busy[i]->ret = 0;
+			}
+			busy[i] = NULL;
+			progress = true;
+		}
+		if (!progress)
+			cpu_relax();
+	}
+
+	for (i = 0; i < NBUS; i++) {
+		if (busy[i]) {
+			poll_abort(&p->bus[i]);
+			ce_deselect(&p->bus[i]);
+			bus_soft_reset(&p->bus[i]);
+			busy[i] = NULL;
+		}
+	}
+	if (need_retry)
+		ppn_bringup(p);
+	mutex_unlock(&p->lock);
+
+	/* Retry any incomplete or errored items individually with full recovery. */
+	if (need_retry) {
+		for (i = 0; i < n; i++) {
+			if (reqs[i].ret == 0 && !(reqs[i].status & ST_GENERAL_ERR))
+				continue;
+			reqs[i].ret = apple_ppn_read_page(p, reqs[i].bank, reqs[i].block,
+							  reqs[i].page, reqs[i].slc,
+							  reqs[i].data, reqs[i].meta,
+							  &reqs[i].status);
+		}
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_ppn_read_batch);
 
 #ifdef SFTL_NO_WRITE
 /* The read-only build carries no program or erase sequence at all. */
