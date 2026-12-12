@@ -117,6 +117,7 @@ struct amtd {
 };
 
 static struct amtd *amtd_attached;
+static struct amtd *amtd_reserved_attached;
 
 bool apple_mtd_attached(void)
 {
@@ -715,9 +716,129 @@ static const struct kernel_param_ops mtd_param_ops = {
 module_param_cb(mtd, &mtd_param_ops, NULL, 0644);
 MODULE_PARM_DESC(mtd, "Write 1 to create the MTD device (mtd_area=...), 0 to remove it");
 
+static int amtd_reserved_attach(void)
+{
+	struct apple_ppn_geo geo;
+	struct amtd *m;
+	int ret;
+
+	if (amtd_reserved_attached)
+		return -EBUSY;
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return -ENOMEM;
+	mutex_init(&m->lock);
+	m->ftl_area = false;
+	m->ppn = apple_ppn_get();
+	if (!m->ppn) {
+		pr_err("apple_mtd: controller is not bound\n");
+		ret = -ENODEV;
+		goto err;
+	}
+	apple_ppn_geometry(m->ppn, &geo);
+	ret = sftl_geo_select(geo.blocks, geo.mlc_pages, geo.slc_pages);
+	if (ret || !geo.supported) {
+		pr_err("apple_mtd: package %s is not a supported one\n", geo.firmware);
+		ret = -ENODEV;
+		goto err;
+	}
+	m->slc = true;
+	m->pages = geo.slc_pages;
+	m->writable = p_write && apple_ppn_write_allowed(m->ppn);
+	m->fast_scan = false;
+	m->ubi_only = false;
+	m->buf = vmalloc(AMTD_MAX_BATCH * SFTL_PAGE_SIZE);
+	m->meta = kmalloc(AMTD_MAX_BATCH * SFTL_META_PAGE, GFP_KERNEL);
+	m->vbuf = vmalloc(SFTL_PAGE_SIZE);
+	m->vmeta = kmalloc(SFTL_META_PAGE, GFP_KERNEL);
+	m->rcache_buf = vmalloc(AMTD_RCACHE_MAX * SFTL_PAGE_SIZE);
+	if (!m->buf || !m->meta || !m->vbuf || !m->vmeta || !m->rcache_buf) {
+		ret = -ENOMEM;
+		goto err;
+	}
+	for (ret = 0; ret < AMTD_RCACHE_MAX; ret++)
+		m->rcache[ret].data = m->rcache_buf + ret * SFTL_PAGE_SIZE;
+	m->rcache_last_active = 0;
+	ret = amtd_build_map(m);
+	if (ret)
+		goto err;
+
+	m->mtd.name = "apple-nand-reserved";
+	m->mtd.type = MTD_NANDFLASH;
+	m->mtd.flags = m->writable ? MTD_CAP_NANDFLASH : MTD_CAP_ROM;
+	m->mtd.writesize = SFTL_PAGE_SIZE;
+	m->mtd.writebufsize = SFTL_PAGE_SIZE;
+	m->mtd.erasesize = m->pages * SFTL_PAGE_SIZE;
+	m->mtd.size = (u64)m->neb * m->mtd.erasesize;
+	m->mtd.oobsize = 0;
+	m->mtd.ecc_strength = 1;
+	m->mtd.bitflip_threshold = 1;
+	m->mtd.owner = THIS_MODULE;
+	m->mtd.priv = m;
+	m->mtd._read = amtd_read;
+	m->mtd._write = amtd_write;
+	m->mtd._erase = amtd_erase;
+	m->mtd._block_isbad = amtd_isbad;
+	m->mtd._block_markbad = amtd_markbad;
+	ret = mtd_device_register(&m->mtd, NULL, 0);
+	if (ret)
+		goto err;
+	amtd_reserved_attached = m;
+	pr_info("apple_mtd: %s: %u eraseblocks of %u KiB (SLC), %u bad, %llu MiB, %s\n",
+		m->mtd.name, m->neb, m->mtd.erasesize >> 10,
+		(u32)bitmap_weight(m->bad, m->neb), m->mtd.size >> 20,
+		m->writable ? "read-write" : "read-only");
+	return 0;
+err:
+	amtd_free(m);
+	return ret;
+}
+
+static int amtd_reserved_detach(void)
+{
+	struct amtd *m = amtd_reserved_attached;
+	int ret;
+
+	if (!m)
+		return 0;
+	ret = mtd_device_unregister(&m->mtd);
+	if (ret)
+		return ret;
+	amtd_reserved_attached = NULL;
+	amtd_free(m);
+	return 0;
+}
+
+static int mtd_reserved_param_set(const char *val, const struct kernel_param *kp)
+{
+	bool want;
+	int ret;
+
+	ret = kstrtobool(val, &want);
+	if (ret)
+		return ret;
+	mutex_lock(&apple_ftl_lock);
+	ret = want ? amtd_reserved_attach() : amtd_reserved_detach();
+	mutex_unlock(&apple_ftl_lock);
+	return ret;
+}
+
+static int mtd_reserved_param_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", amtd_reserved_attached ? 1 : 0);
+}
+
+static const struct kernel_param_ops mtd_reserved_param_ops = {
+	.set = mtd_reserved_param_set,
+	.get = mtd_reserved_param_get,
+};
+module_param_cb(mtd_reserved, &mtd_reserved_param_ops, NULL, 0644);
+MODULE_PARM_DESC(mtd_reserved, "Write 1 to attach the 0xbff0 reserved SLC boot-slot MTD alongside mtd0, 0 to detach");
+
 void apple_mtd_exit(void)
 {
 	mutex_lock(&apple_ftl_lock);
+	amtd_reserved_detach();
 	amtd_detach();
 	mutex_unlock(&apple_ftl_lock);
 }
