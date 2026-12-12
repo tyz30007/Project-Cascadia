@@ -870,6 +870,14 @@
             clock-output-names = "vdec_ps";
         };
 
+        scaler0_ps: scaler0-ps@f101034 {
+            compatible = "apple,s5l8940x-pmgr-clk-gate";
+            #clock-cells = <0>;
+            reg = <0xf101034 0x4>;
+            clocks = <&hperf_nrt_ps>;
+            clock-output-names = "scaler0_ps";
+        };
+
         /* CPU frequency + DWI Buck 0 voltage scaling (500 MHz <-> 1000 MHz).
          * PMGR CPU_CLK_CFG (0x3f100038) takes ADT cpu-clk-cfgs 0x90011042 and
          * 0x90011041; DWI (0x3f700000) drives D1946 PMU Buck 0 (0x3b bit 0)
@@ -956,6 +964,20 @@
             clocks = <&hperf_nrt_ps>, <&vdec_ps>;
             clock-names = "hperf_nrt", "vdec";
             firmware-name = "apple/vxd390-fsa.bin";
+        };
+
+        /* Apple A5 M2Scaler hardware CSC & polyphase scaler (ADT /arm-io/scaler0,
+         * "scaler,s5l8940x", IRQ 9, hwver 0x00070000). Shares HPERF-NRT with VXD390. */
+        scaler0: video-scaler@8300000 {
+            compatible = "apple,s5l8940x-m2scaler", "apple,s5l8720x-m2scaler";
+            reg = <0x8300000 0x1000>,
+                  <0x8b00000 0x1000>,
+                  <0x8c00000 0x1000>;
+            reg-names = "scaler", "dart", "bridge";
+            interrupts = <9>;
+            clocks = <&hperf_nrt_ps>, <&scaler0_ps>;
+            clock-names = "hperf_nrt", "ps";
+            status = "okay";
         };
 
         i2c0: i2c@3200000 {
