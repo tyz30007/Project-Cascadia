@@ -19,13 +19,46 @@ BL=/sys/class/backlight/apple-pmu-wled
 EHCI=36400000.usb
 EHCI_DRV=/sys/bus/platform/drivers/ehci-platform
 
+lock_owner_alive() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    # kill -0 is refused (EPERM) for another user's live process.
+    kill -0 "$1" 2>/dev/null || [ -d "/proc/$1" ] || return 1
+    # A killed holder nobody has reaped yet is a zombie: dead too.
+    case "$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null)" in
+        Z*|X*) return 1 ;;
+    esac
+    return 0
+}
+
+# Remove the lock if it still names the dead holder $1.  Breakers take
+# $LOCK.break first (held for this check only, never across a sleep), so two
+# runs that both find the same dead holder cannot have the second remove the
+# lock the first has just taken.
+lock_break() {
+    mkdir "$LOCK.break" 2>/dev/null || return 1
+    if [ "$(readlink "$LOCK" 2>/dev/null)" = "$1" ]; then
+        rm -f "$LOCK"
+        echo "p105-standby: broke the stale lock of pid $1" >&2
+    fi
+    rmdir "$LOCK.break"
+}
+
+# The lock is a symlink whose target is the holder's PID: ln -s makes it
+# with its content in one step, so a run killed while holding it (SIGKILL,
+# the OOM killer) leaves a lock that names it, and the next run breaks it
+# instead of failing until a reboot.  A live holder still makes a run give
+# up after 2 s.
 lock_acquire() {
     n=0
-    while ! mkdir "$LOCK" 2>/dev/null; do
+    while ! ln -sT "$$" "$LOCK" 2>/dev/null; do
+        holder=$(readlink "$LOCK" 2>/dev/null) || holder=
         n=$((n + 1))
         if [ "$n" -ge 40 ]; then
-            echo "p105-standby: lock busy" >&2
+            echo "p105-standby: lock busy (pid ${holder:-?})" >&2
             exit 1
+        fi
+        if [ -n "$holder" ] && ! lock_owner_alive "$holder"; then
+            lock_break "$holder" && continue
         fi
         sleep 0.05
     done
@@ -36,7 +69,7 @@ lock_acquire() {
 lock_release() {
     # The delayed enter-auto worker may outlive another lock acquisition.
     trap - EXIT
-    rmdir "$LOCK" 2>/dev/null || true
+    [ "$(readlink "$LOCK" 2>/dev/null)" = "$$" ] && rm -f "$LOCK"
     trap - HUP INT TERM
 }
 
