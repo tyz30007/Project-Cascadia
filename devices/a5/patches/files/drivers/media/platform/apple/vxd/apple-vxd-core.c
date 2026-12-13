@@ -787,11 +787,11 @@ static void apple_vxd_remove(struct platform_device *pdev)
 }
 
 /*
- * Reboot and kexec: stop the decoder's firmware so a kernel started next
- * (kexec) finds the coprocessor idle and probes it afresh. Leave the GART
- * alone here: kexec does not stop user space, so an in-flight decode or
- * open fd may still reference GART pages until the machine actually resets
- * (mirrors OrchardLinux/linux commit ad6c31f + e65da1e).
+ * Reboot and kexec: stop the decoder's firmware and keep jobs from starting
+ * it again, so a kernel started next (kexec) finds the coprocessor idle and
+ * probes it afresh. User space may still run (kexec does not freeze it), so
+ * the video node and the GART stay for its open file handles. This is
+ * OrchardLinux/linux ad6c31f; e65da1e is the suppress_bind_attrs below.
  */
 static void apple_vxd_shutdown(struct platform_device *pdev)
 {
@@ -800,6 +800,15 @@ static void apple_vxd_shutdown(struct platform_device *pdev)
 	if (!vxd)
 		return;
 	apple_vxd_fw_request_cancel(vxd);
+	/*
+	 * As in apple_vxd_suspend(): no job may start the firmware again.
+	 * Hold off a last close, which frees the context this waits on.
+	 */
+	if (vxd->m2m_dev) {
+		mutex_lock(&vxd->mdev.req_queue_mutex);
+		v4l2_m2m_suspend(vxd->m2m_dev);
+		mutex_unlock(&vxd->mdev.req_queue_mutex);
+	}
 	vxd_watchdogs_cancel(vxd);
 	apple_vxd_fw_cleanup(vxd);
 	flush_work(&vxd->job_done_work);
