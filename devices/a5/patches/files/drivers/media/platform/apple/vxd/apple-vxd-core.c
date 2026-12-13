@@ -787,9 +787,11 @@ static void apple_vxd_remove(struct platform_device *pdev)
 }
 
 /*
- * Reboot and kexec: stop the decoder's firmware and its GART, so a kernel
- * started next (kexec) finds the coprocessor idle and probes it afresh.
- * The video node stays: user space is gone by now.
+ * Reboot and kexec: stop the decoder's firmware so a kernel started next
+ * (kexec) finds the coprocessor idle and probes it afresh. Leave the GART
+ * alone here: kexec does not stop user space, so an in-flight decode or
+ * open fd may still reference GART pages until the machine actually resets
+ * (mirrors OrchardLinux/linux commit ad6c31f + e65da1e).
  */
 static void apple_vxd_shutdown(struct platform_device *pdev)
 {
@@ -803,7 +805,6 @@ static void apple_vxd_shutdown(struct platform_device *pdev)
 	flush_work(&vxd->job_done_work);
 	vxd_watchdogs_cancel(vxd);
 	cancel_work_sync(&vxd->sched_work);
-	apple_vxd_gart_fini(vxd);
 }
 
 static struct platform_driver apple_vxd_driver = {
@@ -814,6 +815,7 @@ static struct platform_driver apple_vxd_driver = {
 		.name = APPLE_VXD_DRV_NAME,
 		.pm = &apple_vxd_pm_ops,
 		.of_match_table = apple_vxd_of_match,
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(apple_vxd_driver);

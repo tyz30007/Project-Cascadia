@@ -16,6 +16,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/spinlock.h>
@@ -154,7 +155,15 @@ static const struct m2scaler_fmt m2scaler_formats[] = {
 	},
 };
 
-/* Q3.9 CSC 3x3 matrices (0x200 = 1.0), directly from AppleM2ScalerCSC */
+/*
+ * Q3.9 CSC 3x3 matrices (0x200 = 1.0), based on AppleM2ScalerCSC.
+ * Hardware testing confirms the CSC block applies these coefficients directly
+ * with no hidden range/matrix compensation:
+ *  - csc_yuv2rgb_709_full[2] uses Rec. 709 0x326 (round(2*(1-0.2126)*512))
+ *    rather than Apple's 0x319, matching V4L2 Rec. 709 within +/-1.
+ *  - csc_rgb2yuv_709_full is added (AppleM2ScalerCSC only ships 709_lim) so
+ *    full-range BT.709 RGB->YUV reaches Y=255 instead of compressing to Y=218.
+ */
 static const u32 csc_identity[9] = {
 	0x200, 0x000, 0x000, 0x000, 0x200, 0x000, 0x000, 0x000, 0x200,
 };
@@ -168,7 +177,7 @@ static const u32 csc_yuv2rgb_709_lim[9] = {
 	0x254, 0x000, 0x396, 0x254, 0xf93, 0xeef, 0x254, 0x439, 0x000,
 };
 static const u32 csc_yuv2rgb_709_full[9] = {
-	0x200, 0x000, 0x319, 0x200, 0xfa0, 0xf10, 0x200, 0x3b6, 0x000,
+	0x200, 0x000, 0x326, 0x200, 0xfa0, 0xf10, 0x200, 0x3b6, 0x000,
 };
 static const u32 csc_rgb2yuv_601_lim[9] = {
 	0x084, 0x102, 0x032, 0xfb4, 0xf6b, 0x0e1, 0x0e1, 0xf44, 0xfdc,
@@ -178,6 +187,9 @@ static const u32 csc_rgb2yuv_601_full[9] = {
 };
 static const u32 csc_rgb2yuv_709_lim[9] = {
 	0x05d, 0x139, 0x020, 0xfcd, 0xf53, 0x0e0, 0x0e0, 0xf35, 0xfeb,
+};
+static const u32 csc_rgb2yuv_709_full[9] = {
+	0x06d, 0x16e, 0x025, 0xfc6, 0xf3b, 0x0ff, 0x0ff, 0xf18, 0xfe9,
 };
 
 /* HPERF-NRT AXI bridge QoS tunables from ADT pmgr/bridge-settings (group 0) */
@@ -202,6 +214,7 @@ struct m2scaler_ctx {
 	struct v4l2_fh fh;
 	struct m2scaler_dev *dev;
 	struct m2scaler_q_data out_q;	/* V4L2 OUTPUT = scaler input */
+	struct v4l2_rect crop;		/* visible OUTPUT rectangle, origin only */
 	struct m2scaler_q_data cap_q;	/* V4L2 CAPTURE = scaler output */
 	enum v4l2_colorspace colorspace;
 	enum v4l2_ycbcr_encoding ycbcr_enc;
@@ -245,13 +258,33 @@ static const struct m2scaler_fmt *m2scaler_find_fmt(u32 fourcc)
 	return &m2scaler_formats[0];
 }
 
+static u32 m2scaler_max_bpl(const struct m2scaler_fmt *fmt)
+{
+	/*
+	 * SC_SRC_STRIDE / SC_DST_STRIDE hold 16-bit stride fields:
+	 * plane 0 in pixels (bytesperline / bpp_p0) and, for 2-plane formats,
+	 * plane 1 in bytes (bytesperline). Keep both within 0xffff and aligned
+	 * to the pixel stride so hardware registers never truncate.
+	 */
+	u32 max_bpl = (fmt->num_hw_planes == 2) ? 0xffffU : (0xffffU * fmt->bpp_p0);
+
+	return round_down(max_bpl, fmt->bpp_p0);
+}
+
 static u32 m2scaler_calc_sizeimage(const struct m2scaler_fmt *fmt,
 				   u32 bytesperline, u32 height)
 {
-	u32 p0 = bytesperline * height;
+	u32 p0, p1, total;
 
-	if (fmt->num_hw_planes == 2)
-		return p0 + bytesperline * (height / fmt->chroma_vdiv);
+	if (check_mul_overflow(bytesperline, height, &p0))
+		return U32_MAX;
+
+	if (fmt->num_hw_planes == 2) {
+		if (check_mul_overflow(bytesperline, height / fmt->chroma_vdiv, &p1) ||
+		    check_add_overflow(p0, p1, &total))
+			return U32_MAX;
+		return total;
+	}
 	return p0;
 }
 
@@ -456,6 +489,10 @@ static void m2scaler_device_run(void *priv)
 	src_buf = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 
+	/*
+	 * The second plane starts after the full coded luma allocation,
+	 * even when the visible crop ends before the last stored row.
+	 */
 	src_addr0 = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
 	if (sfmt->num_hw_planes == 2)
 		src_addr1 = src_addr0 + ctx->out_q.bytesperline * ctx->out_q.height;
@@ -479,7 +516,7 @@ static void m2scaler_device_run(void *priv)
 	writel((src_stride_p1 << 16) | (src_stride_p0 & 0xffff),
 	       sdev->regs + SC_SRC_STRIDE);
 	writel(0, sdev->regs + SC_SRC_OFFSET);
-	writel(((ctx->out_q.width & 0x7fff) << 16) | (ctx->out_q.height & 0x7fff),
+	writel(((ctx->crop.width & 0x7fff) << 16) | (ctx->crop.height & 0x7fff),
 	       sdev->regs + SC_SRC_SIZE);
 	writel(0, sdev->regs + SC_SRC_CHROMA_OFFSET);
 
@@ -494,8 +531,8 @@ static void m2scaler_device_run(void *priv)
 	writel(0, sdev->regs + SC_DST_OFFSET);
 
 	/* Scaling ratios (Q3.16 fixed point) */
-	h_ratio = (u32)div_u64((u64)ctx->out_q.width << 16, ctx->cap_q.width);
-	v_ratio = (u32)div_u64((u64)ctx->out_q.height << 16, ctx->cap_q.height);
+	h_ratio = (u32)div_u64((u64)ctx->crop.width << 16, ctx->cap_q.width);
+	v_ratio = (u32)div_u64((u64)ctx->crop.height << 16, ctx->cap_q.height);
 	writel(h_ratio & 0x7ffff, sdev->regs + SC_H_RATIO);
 	writel(v_ratio & 0x7ffff, sdev->regs + SC_V_RATIO);
 	writel(0, sdev->regs + SC_ROTATION);
@@ -504,9 +541,9 @@ static void m2scaler_device_run(void *priv)
 	/* Filter coefficients (reload only when downscale bucket changes) */
 	hb = m2scaler_ratio_to_bucket(h_ratio);
 	vb = m2scaler_ratio_to_bucket(v_ratio);
-	ch_ratio = (u32)div_u64((u64)(ctx->out_q.width / sfmt->chroma_hdiv) << 16,
+	ch_ratio = (u32)div_u64((u64)(ctx->crop.width / sfmt->chroma_hdiv) << 16,
 				ctx->cap_q.width / dfmt->chroma_hdiv);
-	cv_ratio = (u32)div_u64((u64)(ctx->out_q.height / sfmt->chroma_vdiv) << 16,
+	cv_ratio = (u32)div_u64((u64)(ctx->crop.height / sfmt->chroma_vdiv) << 16,
 				ctx->cap_q.height / dfmt->chroma_vdiv);
 	chb = m2scaler_ratio_to_bucket(ch_ratio);
 	cvb = m2scaler_ratio_to_bucket(cv_ratio);
@@ -546,7 +583,7 @@ static void m2scaler_device_run(void *priv)
 		if (!full_range)
 			ctrl |= SC_CTRL_DST_VIDEO_RANGE;
 		if (bt709)
-			csc = csc_rgb2yuv_709_lim;
+			csc = full_range ? csc_rgb2yuv_709_full : csc_rgb2yuv_709_lim;
 		else
 			csc = full_range ? csc_rgb2yuv_601_full : csc_rgb2yuv_601_lim;
 	} else {
@@ -612,6 +649,26 @@ static void m2scaler_buf_queue(struct vb2_buffer *vb)
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
 }
 
+static int m2scaler_prepare_streaming(struct vb2_queue *vq)
+{
+	struct m2scaler_ctx *ctx = vb2_get_drv_priv(vq);
+	struct vb2_queue *other;
+
+	/* The other format can still change after the first STREAMON. */
+	other = V4L2_TYPE_IS_OUTPUT(vq->type) ?
+		v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx) :
+		v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx);
+	if (!vb2_is_streaming(other))
+		return 0;
+
+	/* Each Q3.16 ratio must fit before device_run masks it to 19 bits. */
+	if (ctx->crop.width >= 8 * ctx->cap_q.width ||
+	    ctx->crop.height >= 8 * ctx->cap_q.height)
+		return -ERANGE;
+
+	return 0;
+}
+
 static void m2scaler_stop_streaming(struct vb2_queue *vq)
 {
 	struct m2scaler_ctx *ctx = vb2_get_drv_priv(vq);
@@ -632,6 +689,7 @@ static const struct vb2_ops m2scaler_qops = {
 	.queue_setup = m2scaler_queue_setup,
 	.buf_prepare = m2scaler_buf_prepare,
 	.buf_queue = m2scaler_buf_queue,
+	.prepare_streaming = m2scaler_prepare_streaming,
 	.stop_streaming = m2scaler_stop_streaming,
 	.wait_prepare = vb2_ops_wait_prepare,
 	.wait_finish = vb2_ops_wait_finish,
@@ -738,7 +796,7 @@ static int m2scaler_try_fmt(struct file *file, void *priv, struct v4l2_format *f
 	struct m2scaler_ctx *ctx = container_of(priv, struct m2scaler_ctx, fh);
 	struct v4l2_pix_format *pix = &f->fmt.pix;
 	const struct m2scaler_fmt *fmt = m2scaler_find_fmt(pix->pixelformat);
-	u32 min_bpl;
+	u32 min_bpl, max_bpl;
 
 	pix->pixelformat = fmt->fourcc;
 	pix->width = clamp_t(u32, round_up(pix->width, 2), M2SCALER_MIN_W, M2SCALER_MAX_W);
@@ -746,10 +804,12 @@ static int m2scaler_try_fmt(struct file *file, void *priv, struct v4l2_format *f
 	pix->field = V4L2_FIELD_NONE;
 
 	min_bpl = pix->width * fmt->bpp_p0;
-	if (pix->bytesperline < min_bpl)
-		pix->bytesperline = min_bpl;
-	/* Keep bytesperline aligned to pixel boundary */
+	max_bpl = m2scaler_max_bpl(fmt);
+	/* Clamp before round_up so values near U32_MAX cannot wrap to 0 */
+	pix->bytesperline = clamp_t(u32, pix->bytesperline, min_bpl, max_bpl);
 	pix->bytesperline = round_up(pix->bytesperline, fmt->bpp_p0);
+	if (pix->bytesperline > max_bpl)
+		pix->bytesperline = max_bpl;
 	pix->sizeimage = m2scaler_calc_sizeimage(fmt, pix->bytesperline, pix->height);
 
 	if (V4L2_TYPE_IS_CAPTURE(f->type)) {
@@ -757,6 +817,94 @@ static int m2scaler_try_fmt(struct file *file, void *priv, struct v4l2_format *f
 		pix->ycbcr_enc = ctx->ycbcr_enc;
 		pix->quantization = ctx->quantization;
 	}
+	return 0;
+}
+
+static struct v4l2_rect m2scaler_bounds(const struct m2scaler_ctx *ctx)
+{
+	return (struct v4l2_rect) {
+		.width = ctx->out_q.width, .height = ctx->out_q.height,
+	};
+}
+
+static int m2scaler_g_selection(struct file *file, void *priv,
+				struct v4l2_selection *sel)
+{
+	struct m2scaler_ctx *ctx = container_of(priv, struct m2scaler_ctx, fh);
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
+		return -EINVAL;
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+		sel->r = ctx->crop;
+		return 0;
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+		sel->r = m2scaler_bounds(ctx);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * The scaler currently starts at (0, 0). Round each extent to an even
+ * number of pixels and respect containment relative to that fixed origin.
+ * Use a wide signed endpoint even for requests outside the coded frame.
+ */
+static int m2scaler_crop_extent(s32 start, u32 *size, u32 low, u32 high, u32 flags)
+{
+	s64 end = (s64)start + *size;
+	u32 extent;
+
+	if (flags & V4L2_SEL_FLAG_GE) {
+		if (start < 0 || end > high)
+			return -ERANGE;
+		low = max_t(u32, low, round_up((u32)end, 2));
+	}
+	if (flags & V4L2_SEL_FLAG_LE) {
+		if (start > 0 || end < low)
+			return -ERANGE;
+		high = min_t(u32, high, round_down((u32)end, 2));
+	}
+	/*
+	 * At origin zero the extent is twice the center. Preserve the
+	 * requested center first, breaking ties toward the original size.
+	 */
+	extent = clamp_t(s64, start + end, low, high);
+	*size = round_down(extent + (start < 0), 2);
+	return 0;
+}
+
+static int m2scaler_s_selection(struct file *file, void *priv,
+				struct v4l2_selection *sel)
+{
+	struct m2scaler_ctx *ctx = container_of(priv, struct m2scaler_ctx, fh);
+	struct v4l2_rect r = sel->r;
+	struct vb2_queue *vq;
+	int ret;
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT ||
+	    sel->target != V4L2_SEL_TGT_CROP ||
+	    (sel->flags & ~(V4L2_SEL_FLAG_LE | V4L2_SEL_FLAG_GE)))
+		return -EINVAL;
+	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, sel->type);
+	if (vb2_is_busy(vq))
+		return -EBUSY;
+
+	ret = m2scaler_crop_extent(r.left, &r.width, M2SCALER_MIN_W,
+				   ctx->out_q.width, sel->flags);
+	if (ret)
+		return ret;
+	ret = m2scaler_crop_extent(r.top, &r.height, M2SCALER_MIN_H,
+				   ctx->out_q.height, sel->flags);
+	if (ret)
+		return ret;
+
+	r.left = 0;
+	r.top = 0;
+	ctx->crop = r;
+	sel->r = r;
 	return 0;
 }
 
@@ -782,6 +930,7 @@ static int m2scaler_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 	q->sizeimage = pix->sizeimage;
 
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
+		ctx->crop = m2scaler_bounds(ctx);
 		ctx->colorspace = pix->colorspace;
 		ctx->ycbcr_enc = pix->ycbcr_enc;
 		ctx->quantization = pix->quantization;
@@ -800,6 +949,8 @@ static const struct v4l2_ioctl_ops m2scaler_ioctl_ops = {
 	.vidioc_try_fmt_vid_cap = m2scaler_try_fmt,
 	.vidioc_s_fmt_vid_out = m2scaler_s_fmt,
 	.vidioc_s_fmt_vid_cap = m2scaler_s_fmt,
+	.vidioc_g_selection = m2scaler_g_selection,
+	.vidioc_s_selection = m2scaler_s_selection,
 
 	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
@@ -833,6 +984,7 @@ static int m2scaler_open(struct file *file)
 	ctx->out_q.fmt = &m2scaler_formats[0]; /* NV12 */
 	ctx->out_q.width = 640;
 	ctx->out_q.height = 480;
+	ctx->crop = m2scaler_bounds(ctx);
 	ctx->out_q.bytesperline = 640;
 	ctx->out_q.sizeimage = m2scaler_calc_sizeimage(ctx->out_q.fmt, 640, 480);
 
@@ -1042,6 +1194,7 @@ err_m2m:
 err_v4l2:
 	v4l2_device_unregister(&sdev->v4l2_dev);
 err_pm:
+	pm_runtime_dont_use_autosuspend(dev);
 	pm_runtime_disable(dev);
 	return ret;
 }
@@ -1050,10 +1203,11 @@ static void m2scaler_remove(struct platform_device *pdev)
 {
 	struct m2scaler_dev *sdev = platform_get_drvdata(pdev);
 
-	del_timer_sync(&sdev->watchdog);
 	video_unregister_device(&sdev->vfd);
 	v4l2_m2m_release(sdev->m2m_dev);
+	del_timer_sync(&sdev->watchdog);
 	v4l2_device_unregister(&sdev->v4l2_dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 }
 

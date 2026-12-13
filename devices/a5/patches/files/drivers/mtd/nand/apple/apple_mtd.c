@@ -96,6 +96,9 @@ struct amtd {
 	struct mtd_info mtd;
 	struct apple_ppn *ppn;
 	struct mutex lock;		/* one I/O at a time, and the buffers */
+	spinlock_t open_lock;		/* protects open_count and detaching */
+	unsigned int open_count;
+	bool detaching;
 	u32 neb;
 	u16 *eb_block;
 	u8 *eb_bank;
@@ -122,6 +125,38 @@ static struct amtd *amtd_reserved_attached;
 bool apple_mtd_attached(void)
 {
 	return amtd_attached;
+}
+
+/*
+ * mtdcore calls _get_device/_put_device while holding mtd_table_mutex,
+ * whereas amtd_detach()/amtd_reserved_detach() hold apple_ftl_lock across
+ * mtd_device_unregister(). Track opens under a dedicated leaf spinlock so
+ * we can reject detach with -EBUSY without AB-BA lock inversion.
+ */
+static int amtd_get_device(struct mtd_info *mtd)
+{
+	struct amtd *m = mtd->priv;
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&m->open_lock, flags);
+	if (m->detaching)
+		ret = -ENODEV;
+	else
+		m->open_count++;
+	spin_unlock_irqrestore(&m->open_lock, flags);
+	return ret;
+}
+
+static void amtd_put_device(struct mtd_info *mtd)
+{
+	struct amtd *m = mtd->priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->open_lock, flags);
+	if (!WARN_ON(!m->open_count))
+		m->open_count--;
+	spin_unlock_irqrestore(&m->open_lock, flags);
 }
 
 /* Metadata of every page Linux programs: not a type any Apple layer uses. */
@@ -593,6 +628,7 @@ static int amtd_attach(void)
 	if (!m)
 		return -ENOMEM;
 	mutex_init(&m->lock);
+	spin_lock_init(&m->open_lock);
 	if (sysfs_streq(p_area, "ftl")) {
 		m->ftl_area = true;
 	} else if (!sysfs_streq(p_area, "reserved")) {
@@ -661,6 +697,8 @@ static int amtd_attach(void)
 	m->mtd._erase = amtd_erase;
 	m->mtd._block_isbad = amtd_isbad;
 	m->mtd._block_markbad = amtd_markbad;
+	m->mtd._get_device = amtd_get_device;
+	m->mtd._put_device = amtd_put_device;
 	ret = mtd_device_register(&m->mtd, NULL, 0);
 	if (ret)
 		goto err;
@@ -678,13 +716,26 @@ err:
 static int amtd_detach(void)
 {
 	struct amtd *m = amtd_attached;
+	unsigned long flags;
 	int ret;
 
 	if (!m)
 		return 0;
-	ret = mtd_device_unregister(&m->mtd);	/* -EBUSY while UBI holds it */
-	if (ret)
+	spin_lock_irqsave(&m->open_lock, flags);
+	if (m->open_count) {
+		spin_unlock_irqrestore(&m->open_lock, flags);
+		return -EBUSY;
+	}
+	m->detaching = true;
+	spin_unlock_irqrestore(&m->open_lock, flags);
+
+	ret = mtd_device_unregister(&m->mtd);
+	if (ret) {
+		spin_lock_irqsave(&m->open_lock, flags);
+		m->detaching = false;
+		spin_unlock_irqrestore(&m->open_lock, flags);
 		return ret;
+	}
 	amtd_attached = NULL;
 	amtd_free(m);
 	return 0;
@@ -724,10 +775,13 @@ static int amtd_reserved_attach(void)
 
 	if (amtd_reserved_attached)
 		return -EBUSY;
+	if (apple_ftl_is_mounted())
+		return -EBUSY;
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
 	mutex_init(&m->lock);
+	spin_lock_init(&m->open_lock);
 	m->ftl_area = false;
 	m->ppn = apple_ppn_get();
 	if (!m->ppn) {
@@ -780,6 +834,8 @@ static int amtd_reserved_attach(void)
 	m->mtd._erase = amtd_erase;
 	m->mtd._block_isbad = amtd_isbad;
 	m->mtd._block_markbad = amtd_markbad;
+	m->mtd._get_device = amtd_get_device;
+	m->mtd._put_device = amtd_put_device;
 	ret = mtd_device_register(&m->mtd, NULL, 0);
 	if (ret)
 		goto err;
@@ -797,17 +853,55 @@ err:
 static int amtd_reserved_detach(void)
 {
 	struct amtd *m = amtd_reserved_attached;
+	unsigned long flags;
 	int ret;
 
 	if (!m)
 		return 0;
+	spin_lock_irqsave(&m->open_lock, flags);
+	if (m->open_count) {
+		spin_unlock_irqrestore(&m->open_lock, flags);
+		return -EBUSY;
+	}
+	m->detaching = true;
+	spin_unlock_irqrestore(&m->open_lock, flags);
+
 	ret = mtd_device_unregister(&m->mtd);
-	if (ret)
+	if (ret) {
+		spin_lock_irqsave(&m->open_lock, flags);
+		m->detaching = false;
+		spin_unlock_irqrestore(&m->open_lock, flags);
 		return ret;
+	}
 	amtd_reserved_attached = NULL;
 	amtd_free(m);
 	return 0;
 }
+
+static int mtd_reserved_map_get(char *buf, const struct kernel_param *kp)
+{
+	struct amtd *m;
+	int len = 0;
+	u32 eb;
+
+	mutex_lock(&apple_ftl_lock);
+	m = amtd_reserved_attached;
+	if (m) {
+		for (eb = 0; eb < m->neb; eb++) {
+			len += sysfs_emit_at(buf, len, "%u %u %u %u\n",
+					     eb, m->eb_bank[eb], m->eb_block[eb],
+					     test_bit(eb, m->bad) ? 1U : 0U);
+		}
+	}
+	mutex_unlock(&apple_ftl_lock);
+	return len;
+}
+
+static const struct kernel_param_ops mtd_reserved_map_ops = {
+	.get = mtd_reserved_map_get,
+};
+module_param_cb(mtd_reserved_map, &mtd_reserved_map_ops, NULL, 0444);
+MODULE_PARM_DESC(mtd_reserved_map, "Read-only eb->(bank,block,bad) geometry of attached mtd_reserved");
 
 static int mtd_reserved_param_set(const char *val, const struct kernel_param *kp)
 {

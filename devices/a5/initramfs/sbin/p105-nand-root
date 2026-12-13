@@ -40,7 +40,16 @@ p105_try_ubi_root() {
     [ -c /dev/mtd0 ] || { p105_ubi_giveup "no /dev/mtd0"; return 1; }
     ubiattach -p /dev/mtd0 || { p105_ubi_giveup "ubiattach failed"; return 1; }
     mkdir -p /newroot
-    mount -t ubifs -o rw,noatime,compr=lzo ubi0:rootfs /newroot || { p105_ubi_giveup "no ubifs on ubi0:rootfs"; return 1; }
+    ubi_opts="rw,noatime,compr=lzo,chk_data_crc"
+    for nand_opt in $(cat /proc/cmdline); do
+        case "$nand_opt" in
+            rootflags=*)
+                ubi_extra=${nand_opt#rootflags=}
+                [ -n "$ubi_extra" ] && ubi_opts="$ubi_opts,$ubi_extra"
+                ;;
+        esac
+    done
+    mount -t ubifs -o "$ubi_opts" ubi0:rootfs /newroot || { p105_ubi_giveup "no ubifs on ubi0:rootfs"; return 1; }
     if [ ! -x /newroot/sbin/p105-nand-init ]; then
         p105_ubi_giveup "no /sbin/p105-nand-init on ubi0:rootfs"
         return 1

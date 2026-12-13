@@ -192,7 +192,11 @@ MODULE_PARM_DESC(dma, "Read page data by CDMA instead of PIO (default 0; auto-ve
 
 static unsigned int dma_verify = 64;
 module_param(dma_verify, uint, 0444);
-MODULE_PARM_DESC(dma_verify, "CDMA pages per bus cross-checked against PIO");
+MODULE_PARM_DESC(dma_verify, "CDMA pages per bus cross-checked against PIO at bring-up");
+
+static unsigned int dma_verify_every = 256;
+module_param(dma_verify_every, uint, 0644);
+MODULE_PARM_DESC(dma_verify_every, "Periodic CDMA-vs-PIO cross-check stride after bring-up (0 = off, default 256)");
 
 static unsigned long dma_verified;
 static unsigned long dma_fallbacks;
@@ -253,6 +257,7 @@ struct ppn_bus {
 	u8 *vdata;			/* PIO verify data buffer */
 	u8 *vmeta;			/* PIO verify meta buffer */
 	unsigned int verify_left;
+	unsigned int verify_since;
 };
 
 struct apple_ppn {
@@ -1116,6 +1121,53 @@ out:
 	return ret;
 }
 
+static int cdma_verify_page(struct apple_ppn *p, struct ppn_bus *b,
+			    unsigned int bank, unsigned int block,
+			    unsigned int page, bool slc, u8 *data, u8 *meta,
+			    u8 *status)
+{
+	u8 st = *status;
+	u8 vst = 0;
+	int vr = read_page_pio(p, bank, block, page, slc, b->vdata, b->vmeta, &vst);
+
+	if (vr || vst != st ||
+	    memcmp(data, b->vdata, SFTL_PAGE_SIZE) ||
+	    memcmp(meta, b->vmeta, SFTL_META_PAGE)) {
+		unsigned int off;
+
+		for (off = 0; off < SFTL_PAGE_SIZE && data[off] == b->vdata[off]; off++)
+			;
+		dev_err(p->dev,
+			"bus %u: CDMA verify mismatch on bank %u blk %u pg %u (vr=%d st=%#x vst=%#x first_data_diff=%u meta_diff=%d); disabling CDMA\n",
+			bank & 1, bank, block, page, vr, st, vst, off,
+			memcmp(meta, b->vmeta, SFTL_META_PAGE) != 0);
+		p->dma_off = true;
+		dma_fallbacks++;
+		if (!vr && !(vst & ST_GENERAL_ERR)) {
+			memcpy(data, b->vdata, SFTL_PAGE_SIZE);
+			memcpy(meta, b->vmeta, SFTL_META_PAGE);
+			*status = vst;
+			return 0;
+		}
+		return vr ? vr : -EIO;
+	}
+	dma_verified++;
+	return 0;
+}
+
+static bool cdma_should_sample_verify(struct ppn_bus *b)
+{
+	unsigned int every = READ_ONCE(dma_verify_every);
+
+	if (!every)
+		return false;
+	if (++b->verify_since >= every) {
+		b->verify_since = 0;
+		return true;
+	}
+	return false;
+}
+
 static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int block,
 			  unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
 {
@@ -1178,37 +1230,19 @@ static int read_page_once(struct apple_ppn *p, unsigned int bank, unsigned int b
 	read_stats_total_ns += ktime_to_ns(ktime_sub(ktime_get(), t_all));
 	read_stats_pages++;
 
-	/* Cross-check first dma_verify good pages per bus against PIO. */
-	if (st == SFTL_ST_OK && b->verify_left > 0) {
-		u8 vst = 0;
-		int vr = read_page_pio(p, bank, block, page, slc, b->vdata, b->vmeta, &vst);
+	/* Cross-check first dma_verify good pages per bus, plus periodic sampling. */
+	if (st == SFTL_ST_OK && (b->verify_left > 0 || cdma_should_sample_verify(b))) {
+		bool initial = b->verify_left > 0;
+		int vr = cdma_verify_page(p, b, bank, block, page, slc, data, meta, status);
 
-		if (vr || vst != st ||
-		    memcmp(data, b->vdata, SFTL_PAGE_SIZE) ||
-		    memcmp(meta, b->vmeta, SFTL_META_PAGE)) {
-			unsigned int off;
-
-			for (off = 0; off < SFTL_PAGE_SIZE && data[off] == b->vdata[off]; off++)
-				;
-			dev_err(p->dev,
-				"bus %u: CDMA verify mismatch on bank %u blk %u pg %u (vr=%d st=%#x vst=%#x first_data_diff=%u meta_diff=%d); disabling CDMA\n",
-				bank & 1, bank, block, page, vr, st, vst, off,
-				memcmp(meta, b->vmeta, SFTL_META_PAGE) != 0);
-			p->dma_off = true;
-			dma_fallbacks++;
-			if (!vr && !(vst & ST_GENERAL_ERR)) {
-				memcpy(data, b->vdata, SFTL_PAGE_SIZE);
-				memcpy(meta, b->vmeta, SFTL_META_PAGE);
-				*status = vst;
-				return 0;
-			}
-			return vr ? vr : -EIO;
+		if (vr)
+			return vr;
+		if (initial) {
+			b->verify_left--;
+			if (b->verify_left == 0)
+				dev_info(p->dev, "bus %u: CDMA verified against PIO on %u pages\n",
+					 bank & 1, dma_verify);
 		}
-		b->verify_left--;
-		dma_verified++;
-		if (b->verify_left == 0)
-			dev_info(p->dev, "bus %u: CDMA verified against PIO on %u pages\n",
-				 bank & 1, dma_verify);
 	}
 	return 0;
 }
@@ -1303,7 +1337,8 @@ int apple_ppn_read_batch(struct apple_ppn *p, struct apple_ppn_read_req *reqs, u
 
 		/* Drain whichever bus has finished its array read. */
 		for (i = 0; i < NBUS; i++) {
-			const struct ppn_bus *b = &p->bus[i];
+			struct ppn_bus *b = &p->bus[i];
+			bool batch_dma;
 			u64 pio_ns = 0;
 			int r;
 
@@ -1319,13 +1354,19 @@ int apple_ppn_read_batch(struct apple_ppn *p, struct apple_ppn_read_req *reqs, u
 				continue;
 			}
 			read_stats_tr_ns += ktime_to_ns(ktime_sub(ktime_get(), started[i]));
+			batch_dma = READ_ONCE(use_dma) && !p->dma_off && p->cdma &&
+				    b->cmds && b->verify_left == 0;
 			r = read_finish(p, b, busy[i]->data, busy[i]->meta,
-					&busy[i]->status, &pio_ns,
-					READ_ONCE(use_dma) && !p->dma_off && p->cdma &&
-					b->cmds && b->verify_left == 0);
+					&busy[i]->status, &pio_ns, batch_dma);
 			read_stats_pio_ns += pio_ns;
 			read_stats_total_ns += ktime_to_ns(ktime_sub(ktime_get(), started[i]));
 			read_stats_pages++;
+			if (!r && batch_dma && !p->dma_off &&
+			    busy[i]->status == SFTL_ST_OK && cdma_should_sample_verify(b))
+				r = cdma_verify_page(p, b, busy[i]->bank, busy[i]->block,
+						     busy[i]->page, busy[i]->slc,
+						     busy[i]->data, busy[i]->meta,
+						     &busy[i]->status);
 			if (r || (busy[i]->status & ST_GENERAL_ERR)) {
 				busy[i]->ret = r ? r : -EIO;
 				need_retry = true;
