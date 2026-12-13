@@ -1204,8 +1204,16 @@ static void m2scaler_remove(struct platform_device *pdev)
 	struct m2scaler_dev *sdev = platform_get_drvdata(pdev);
 
 	video_unregister_device(&sdev->vfd);
-	v4l2_m2m_release(sdev->m2m_dev);
+	/*
+	 * The IRQ handler and the watchdog both finish jobs through m2m_dev:
+	 * stop them before it is freed.  No new job may start, the one in
+	 * flight ends (its interrupt or the watchdog completes it), then a
+	 * handler or timer callback still running is waited for.
+	 */
+	v4l2_m2m_suspend(sdev->m2m_dev);
+	disable_irq(sdev->irq);
 	del_timer_sync(&sdev->watchdog);
+	v4l2_m2m_release(sdev->m2m_dev);
 	v4l2_device_unregister(&sdev->v4l2_dev);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
@@ -1225,6 +1233,8 @@ static struct platform_driver m2scaler_driver = {
 		.name = M2SCALER_NAME,
 		.of_match_table = m2scaler_of_match,
 		.pm = &m2scaler_pm_ops,
+		/* Open file handles keep using the device after remove(). */
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(m2scaler_driver);
