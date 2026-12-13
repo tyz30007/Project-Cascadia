@@ -200,8 +200,11 @@ MODULE_PARM_DESC(dma_verify_every, "Periodic CDMA-vs-PIO cross-check stride afte
 
 static unsigned long dma_verified;
 static unsigned long dma_fallbacks;
+static unsigned long dma_verify_unstable;
 module_param(dma_verified, ulong, 0444);
 module_param(dma_fallbacks, ulong, 0444);
+module_param(dma_verify_unstable, ulong, 0444);
+MODULE_PARM_DESC(dma_verify_unstable, "CDMA mismatches where two PIO reads also disagreed (read failed with -EIO)");
 
 #if defined(CONFIG_APPLE_PPN_FAULT_INJECT) && !defined(SFTL_NO_WRITE)
 #define PPN_INJECT	1
@@ -1121,38 +1124,75 @@ out:
 	return ret;
 }
 
+static unsigned int first_diff(const u8 *a, const u8 *b, unsigned int len)
+{
+	unsigned int off;
+
+	for (off = 0; off < len && a[off] == b[off]; off++)
+		;
+	return off;
+}
+
+/*
+ * Cross-check a CDMA page against a PIO read of the same page.  PIO uses the
+ * same DATA_OUT timing (read_if_ctrl), so on a mismatch the PIO copy is not
+ * trusted on its own: a second PIO read breaks the tie.  Two equal PIO reads
+ * win, replace the CDMA copy, and CDMA stays off for the boot.  Two
+ * different PIO reads mean the bus reads this page unstably whatever the
+ * transfer path, so this read fails with -EIO and the caller (UBI) reads the
+ * page again; CDMA stays on, as nothing showed it to be the bad path.
+ * Called with p->lock held.
+ */
 static int cdma_verify_page(struct apple_ppn *p, struct ppn_bus *b,
 			    unsigned int bank, unsigned int block,
 			    unsigned int page, bool slc, u8 *data, u8 *meta,
 			    u8 *status)
 {
 	u8 st = *status;
-	u8 vst = 0;
-	int vr = read_page_pio(p, bank, block, page, slc, b->vdata, b->vmeta, &vst);
+	u8 vst = 0, vst2 = 0;
+	int vr, vr2;
 
-	if (vr || vst != st ||
-	    memcmp(data, b->vdata, SFTL_PAGE_SIZE) ||
-	    memcmp(meta, b->vmeta, SFTL_META_PAGE)) {
-		unsigned int off;
+	vr = read_page_pio(p, bank, block, page, slc, b->vdata, b->vmeta, &vst);
+	if (!vr && vst == st &&
+	    !memcmp(data, b->vdata, SFTL_PAGE_SIZE) &&
+	    !memcmp(meta, b->vmeta, SFTL_META_PAGE)) {
+		dma_verified++;
+		return 0;
+	}
 
-		for (off = 0; off < SFTL_PAGE_SIZE && data[off] == b->vdata[off]; off++)
-			;
-		dev_err(p->dev,
-			"bus %u: CDMA verify mismatch on bank %u blk %u pg %u (vr=%d st=%#x vst=%#x first_data_diff=%u meta_diff=%d); disabling CDMA\n",
-			bank & 1, bank, block, page, vr, st, vst, off,
-			memcmp(meta, b->vmeta, SFTL_META_PAGE) != 0);
+	dev_err_ratelimited(p->dev,
+			    "bus %u: CDMA verify mismatch on bank %u blk %u pg %u (vr=%d st=%#x vst=%#x first_data_diff=%u meta_diff=%d)\n",
+			    bank & 1, bank, block, page, vr, st, vst,
+			    first_diff(data, b->vdata, SFTL_PAGE_SIZE),
+			    memcmp(meta, b->vmeta, SFTL_META_PAGE) != 0);
+	if (vr || (vst & ST_GENERAL_ERR)) {
+		/* The check itself failed: there is no copy to trust. */
+		dev_err(p->dev, "bus %u: PIO verify read failed; disabling CDMA\n",
+			bank & 1);
 		p->dma_off = true;
 		dma_fallbacks++;
-		if (!vr && !(vst & ST_GENERAL_ERR)) {
-			memcpy(data, b->vdata, SFTL_PAGE_SIZE);
-			memcpy(meta, b->vmeta, SFTL_META_PAGE);
-			*status = vst;
-			return 0;
-		}
 		return vr ? vr : -EIO;
 	}
-	dma_verified++;
-	return 0;
+
+	/* The CDMA copy is out either way: read again into the caller's buffers. */
+	vr2 = read_page_pio(p, bank, block, page, slc, data, meta, &vst2);
+	if (!vr2 && vst2 == vst &&
+	    !memcmp(data, b->vdata, SFTL_PAGE_SIZE) &&
+	    !memcmp(meta, b->vmeta, SFTL_META_PAGE)) {
+		dev_err(p->dev, "bus %u: two PIO reads agree against CDMA; disabling CDMA\n",
+			bank & 1);
+		p->dma_off = true;
+		dma_fallbacks++;
+		*status = vst2;
+		return 0;
+	}
+
+	dma_verify_unstable++;
+	dev_err_ratelimited(p->dev,
+			    "bus %u: PIO reads disagree on bank %u blk %u pg %u (vr2=%d vst=%#x vst2=%#x first_data_diff=%u); failing the read\n",
+			    bank & 1, bank, block, page, vr2, vst, vst2,
+			    first_diff(data, b->vdata, SFTL_PAGE_SIZE));
+	return vr2 ? vr2 : -EIO;
 }
 
 static bool cdma_should_sample_verify(struct ppn_bus *b)
