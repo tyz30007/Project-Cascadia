@@ -7,6 +7,45 @@
 # the nand-rw profile); read-only with the journal left alone otherwise (the
 # nand-ro profile).  Any check that fails returns to stage 1, which falls back
 # to NFS / RAM.
+
+# The value of rootflags= on the command line (the last one wins, as in the
+# kernel), with the kernel's surrounding double quotes taken off and a
+# quoted value that holds spaces kept whole.  The body is a subshell: the
+# globbing switch-off (a value such as "*" stays literal) and its variables
+# end with it, so nothing leaks into init, which sources this file.
+p105_ubi_rootflags() (
+    set -f
+    nand_val=''
+    nand_open=0
+    for nand_word in $(cat /proc/cmdline); do
+        if [ "$nand_open" = 1 ]; then
+            nand_val="$nand_val $nand_word"
+            case "$nand_word" in *\") nand_open=0 ;; esac
+            continue
+        fi
+        case "$nand_word" in
+            rootflags=\"*\") nand_val=${nand_word#rootflags=} ;;
+            rootflags=\"*) nand_val=${nand_word#rootflags=}; nand_open=1 ;;
+            rootflags=*) nand_val=${nand_word#rootflags=} ;;
+        esac
+    done
+    nand_val=${nand_val#\"}
+    printf '%s' "${nand_val%\"}"
+)
+
+# Mount ubi0:rootfs on /newroot with the base options $1, plus the
+# rootflags= value $2 if there is one, as a single -o argument.  UBIFS
+# refuses an unknown option, so a typo in rootflags= would otherwise cost
+# the NAND root until the boot slot is rewritten: retry once with the base
+# options alone and say so in the kernel log.
+p105_ubi_mount() {
+    if [ -n "$2" ]; then
+        mount -t ubifs -o "$1,$2" ubi0:rootfs /newroot && return 0
+        echo "P105 UBI: mount with rootflags=$2 failed; retrying with $1 only" > /dev/kmsg
+    fi
+    mount -t ubifs -o "$1" ubi0:rootfs /newroot
+}
+
 p105_try_ubi_root() {
     if ! grep -qx apple-aic1-timer /sys/devices/system/clockevents/clockevent0/current_device 2>/dev/null; then
         nand_usb_ready=0
@@ -40,16 +79,8 @@ p105_try_ubi_root() {
     [ -c /dev/mtd0 ] || { p105_ubi_giveup "no /dev/mtd0"; return 1; }
     ubiattach -p /dev/mtd0 || { p105_ubi_giveup "ubiattach failed"; return 1; }
     mkdir -p /newroot
-    ubi_opts="rw,noatime,compr=lzo,chk_data_crc"
-    for nand_opt in $(cat /proc/cmdline); do
-        case "$nand_opt" in
-            rootflags=*)
-                ubi_extra=${nand_opt#rootflags=}
-                [ -n "$ubi_extra" ] && ubi_opts="$ubi_opts,$ubi_extra"
-                ;;
-        esac
-    done
-    mount -t ubifs -o "$ubi_opts" ubi0:rootfs /newroot || { p105_ubi_giveup "no ubifs on ubi0:rootfs"; return 1; }
+    p105_ubi_mount "rw,noatime,compr=lzo,chk_data_crc" "$(p105_ubi_rootflags)" ||
+        { p105_ubi_giveup "no ubifs on ubi0:rootfs"; return 1; }
     if [ ! -x /newroot/sbin/p105-nand-init ]; then
         p105_ubi_giveup "no /sbin/p105-nand-init on ubi0:rootfs"
         return 1
