@@ -33,6 +33,10 @@ PATCHDIR = os.path.join(ROOT, "patches")
 # New files: (path relative to both patches/files/ and the kernel tree)
 NEW_FILES = [
     "arch/arm/include/asm/apple_boot.h",
+    "drivers/cpuidle/cpuidle-apple-s5l.c",
+    "drivers/cpufreq/apple-s5l8940x-cpufreq.c",
+    "drivers/media/platform/apple/apple-m2scaler.c",
+    "drivers/media/platform/apple/apple-m2scaler-filters.h",
     "arch/arm/mach-apple/Kconfig",
     "arch/arm/mach-apple/Makefile",
     "arch/arm/mach-apple/apple.c",
@@ -78,6 +82,7 @@ NEW_FILES = [
 # command line).  Its Kconfig/Makefile glue is patches/tree/0003-nand-apple.patch.
 NEW_DIRS = [
     "drivers/mtd/nand/apple",
+    "drivers/media/platform/apple/vxd",
 ]
 
 # Glue edits: (file, anchor substring, text to insert after that line)
